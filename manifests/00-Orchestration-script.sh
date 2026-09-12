@@ -313,6 +313,34 @@ wait_for_kyverno_crds() {
     return 1
 }
 
+# Bridges a real gap between "Kyverno's Deployments are Ready" (checked via
+# rollout status in install_kyverno()) and "the kyverno-svc admission
+# webhook is actually dialable". A rolling update - which the infra-pool
+# pin in install_kyverno() triggers on every run - can leave a Service's
+# kube-proxy/eBPF datapath lagging a few seconds behind pod-Ready, and
+# Kyverno's own webhook server does cert/registration work after process
+# start too. Confirmed live: applying 09-kyverno-vlan-ready-mutatingpolicy.yaml
+# failed with "failed calling webhook \"validate-policy.kyverno.svc\": ...
+# dial tcp ...:443: i/o timeout" immediately after every preceding
+# rollout-status/CRD check had already passed. This check only confirms the
+# Service has ready endpoints, not that a dial will actually succeed - it's
+# deliberately non-fatal (always returns 0) and paired with the retry loop
+# around the real kubectl apply in apply_kyverno_clusterpolicy()/
+# apply_kyverno_mutatingpolicy() below for the remaining race window.
+wait_for_kyverno_webhook_ready() {
+    log "Waiting for kyverno-svc endpoints to be ready..."
+    local i
+    for i in {1..30}; do
+        if [[ -n "$(kubectl get endpoints kyverno-svc -n "$KYVERNO_NAMESPACE" -o jsonpath='{.subsets[*].addresses}' 2>/dev/null)" ]]; then
+            log "kyverno-svc has ready endpoints."
+            return 0
+        fi
+        sleep 2
+    done
+    log "kyverno-svc did not report ready endpoints in time - proceeding anyway (the policy-apply retry loop below will catch a transient webhook failure)."
+    return 0
+}
+
 # Detects whether this cluster's Kyverno ships the CEL-based
 # policies.kyverno.io/v1 MutatingPolicy CRD. True on any Kyverno recent
 # enough to have it (confirmed live on this project's own clusters running
@@ -330,6 +358,7 @@ mutating_policy_crd_available() {
 # for why that matters (duplicate, independently-appended tolerations).
 apply_kyverno_policy() {
     wait_for_kyverno_crds
+    wait_for_kyverno_webhook_ready
 
     if mutating_policy_crd_available; then
         log "mutatingpolicies.policies.kyverno.io CRD available - using CEL-based MutatingPolicy."
@@ -358,9 +387,26 @@ apply_kyverno_clusterpolicy() {
     # installed - discovered live when app pods stayed Pending with zero
     # mutation despite Kyverno itself reporting all pods Running. Now we
     # check the exit code and fail loudly instead.
-    if ! kubectl apply -f "$KYVERNO_POLICY_FILE"; then
-        log "Failed to apply Kyverno policy: $KYVERNO_POLICY_FILE"
-        log "Kyverno is running but the VLAN gating policy is NOT installed - app pods will stay Pending."
+    #
+    # Retries mirror the Kyverno install-manifest retry in install_kyverno()
+    # above: this apply calls the kyverno-svc validating webhook internally,
+    # and a transient "dial tcp ...:443: i/o timeout" against that webhook
+    # (see wait_for_kyverno_webhook_ready()'s comment) shouldn't fail the
+    # whole deploy on one blip any more than a flaky install-manifest fetch
+    # should.
+    local kyverno_policy_apply_attempt kyverno_policy_apply_ok="false"
+    for kyverno_policy_apply_attempt in 1 2 3; do
+        if kubectl apply -f "$KYVERNO_POLICY_FILE"; then
+            kyverno_policy_apply_ok="true"
+            break
+        fi
+        log "Failed to apply Kyverno policy: $KYVERNO_POLICY_FILE (attempt ${kyverno_policy_apply_attempt}/3)."
+        if [[ "$kyverno_policy_apply_attempt" != 3 ]]; then
+            sleep 10
+        fi
+    done
+    if [[ "$kyverno_policy_apply_ok" != "true" ]]; then
+        log "Kyverno is running but the VLAN gating policy is NOT installed after 3 attempts - app pods will stay Pending."
         exit 1
     fi
 
@@ -391,9 +437,25 @@ apply_kyverno_mutatingpolicy() {
         exit 1
     fi
 
-    if ! kubectl apply -f "$KYVERNO_MUTATINGPOLICY_FILE"; then
-        log "Failed to apply Kyverno policy: $KYVERNO_MUTATINGPOLICY_FILE"
-        log "Kyverno is running but the VLAN gating policy is NOT installed - app pods will stay Pending."
+    # Retries mirror the Kyverno install-manifest retry in install_kyverno()
+    # above, and apply_kyverno_clusterpolicy()'s identical loop: this apply
+    # calls the kyverno-svc validating webhook internally, and a transient
+    # "dial tcp ...:443: i/o timeout" against that webhook (see
+    # wait_for_kyverno_webhook_ready()'s comment) shouldn't fail the whole
+    # deploy on one blip.
+    local kyverno_mutatingpolicy_apply_attempt kyverno_mutatingpolicy_apply_ok="false"
+    for kyverno_mutatingpolicy_apply_attempt in 1 2 3; do
+        if kubectl apply -f "$KYVERNO_MUTATINGPOLICY_FILE"; then
+            kyverno_mutatingpolicy_apply_ok="true"
+            break
+        fi
+        log "Failed to apply Kyverno policy: $KYVERNO_MUTATINGPOLICY_FILE (attempt ${kyverno_mutatingpolicy_apply_attempt}/3)."
+        if [[ "$kyverno_mutatingpolicy_apply_attempt" != 3 ]]; then
+            sleep 10
+        fi
+    done
+    if [[ "$kyverno_mutatingpolicy_apply_ok" != "true" ]]; then
+        log "Kyverno is running but the VLAN gating policy is NOT installed after 3 attempts - app pods will stay Pending."
         exit 1
     fi
 

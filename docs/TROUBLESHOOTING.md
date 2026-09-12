@@ -454,6 +454,54 @@ kubectl patch deployment konnectivity-agent-autoscaler -n kube-system --type mer
 
 ---
 
+## 25. `00-Orchestration-Script.sh` fails applying the Kyverno VLAN gating policy with `failed calling webhook "validate-policy.kyverno.svc": ... dial tcp ...:443: i/o timeout`
+
+**Symptom:** every Kyverno Deployment (`kyverno-admission-controller`, `kyverno-cleanup-controller`,
+`kyverno-reports-controller`, etc.) reports `successfully rolled out`, Kyverno's CRDs are confirmed
+available, and then applying `09-kyverno-vlan-ready-mutatingpolicy.yaml` (or the legacy
+`09-kyverno-vlan-ready-policy.yaml` ClusterPolicy on an older Kyverno) fails outright:
+
+```
+Error from server (InternalError): error when creating "09-kyverno-vlan-ready-mutatingpolicy.yaml": Internal error occurred: failed calling webhook "validate-policy.kyverno.svc": failed to call webhook: Post "https://kyverno-svc.kyverno.svc:443/policyvalidate?timeout=10s": dial tcp <ip>:443: i/o timeout
+```
+
+On a fresh deploy this then triggers the script's own cleanup path (safe - see below), tearing down
+everything it had just created this run and exiting.
+
+**Cause:** `install_kyverno()` waits for every Kyverno Deployment's `rollout status` (pods Ready) and
+then for the two CRDs to exist, but neither check confirms the `kyverno-svc` **Service** is actually
+dialable yet. `install_kyverno()`'s own infra-pool pin (`kubectl patch deployment ... nodeSelector`)
+triggers a rolling update on 4 of Kyverno's 5 Deployments on *every* run, and a Service's kube-proxy/
+eBPF datapath (Cilium on LKE Enterprise, Calico on Standard) can lag a few seconds behind pod-Ready
+right after a rollout - separately, Kyverno's own webhook server does cert/registration work after
+process start that isn't reflected in the container's readiness probe either. Neither
+`apply_kyverno_clusterpolicy()` nor `apply_kyverno_mutatingpolicy()` retried the `kubectl apply` call
+itself, unlike the Kyverno *install manifest* step a few lines earlier in `install_kyverno()`, which
+already retries exactly this class of transient failure 3 times.
+
+**Is this destructive?** No, beyond the k8s objects this run itself created. `cleanup()`'s automatic
+teardown only fires when `is_fresh_deploy()` was true at the very start of this run (checked once,
+before this script touches anything - see that function's own comment) - it deletes only the
+kube-system objects this project manages (etcd, both controllers, ConfigMaps/Secret, the Kyverno
+policy itself), never Kyverno's own Deployments/CRDs and never any Linode-level infrastructure (no
+node pool deletion, no Linode API calls). On a re-run against an already-working deployment
+(`is_fresh_deploy()` false), cleanup is skipped entirely and the script just exits with the error.
+
+**Fixed on `dev`:** `apply_kyverno_policy()` now calls a new `wait_for_kyverno_webhook_ready()` (polls
+`kubectl get endpoints kyverno-svc -n kyverno` for ready addresses, up to 60s, non-fatal - a
+best-effort check, not a guarantee) before dispatching to either policy-apply function, and both
+`apply_kyverno_clusterpolicy()` and `apply_kyverno_mutatingpolicy()` now retry their `kubectl apply`
+3 times with a 10s backoff, mirroring the install-manifest retry pattern already used above them in
+`install_kyverno()`.
+
+**If you're on an older checkout and hit this:** it's very likely transient - just re-run
+`./00-Orchestration-Script.sh` again. If it fails the same way repeatedly, check
+`kubectl get endpoints kyverno-svc -n kyverno` (empty `subsets` means the Service genuinely has no
+ready backend yet - wait and retry) and `kubectl get pods -n kyverno` for a Kyverno pod stuck
+`CrashLoopBackOff`/`Pending` rather than assuming this is the same transient race.
+
+---
+
 ## General debugging commands
 
 Useful starting points for anything not covered by a specific entry above:
