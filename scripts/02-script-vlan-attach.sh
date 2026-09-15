@@ -799,6 +799,80 @@ push_route() {
     fi
 }
 
+# === Function to harden the VLAN interface against stray IPv6 SLAAC/RA state ===
+#
+# The VLAN interface is meant to be a private, node-scoped L2 segment - it
+# should never carry a globally-routable address or take part in default
+# route selection for IPv6. Confirmed live (2026-09-15, NAT Fleet cutover
+# testing on cluster 655230): even though every interface's `accept_ra`
+# sysctl already read 0 by the time this script ran, one node's VLAN
+# interface had still picked up a real public IPv6 GUA via SLAAC plus an
+# RA-learned default route, which the kernel merged into the same IPv6
+# multipath ("ECMP") default-route group as the legitimate eth1 IPv6
+# default. Root cause is a boot-time race entirely in the underlying OS
+# network bring-up (netplan/systemd-networkd), before this container ever
+# starts: the kernel briefly accepts an RA using the *default* per-interface
+# template (net.ipv6.conf.default.accept_ra) before netplan writes the
+# interface-specific accept_ra=0 override moments later - and once an
+# address/route is learned via RA, setting accept_ra=0 afterward does NOT
+# retroactively evict it (that sysctl only gates *future* RA processing, not
+# already-applied state). Confirmed real, reproducible impact: `ping -6` to
+# a real external address hard-failed with "Destination unreachable"
+# whenever the kernel's ECMP hash for that destination selected the stray
+# VLAN nexthop; it self-healed once the RA-derived lease aged out
+# (~1 hour), but that's up to an hour of partial, destination-dependent IPv6
+# breakage per occurrence, on an unpredictable subset of nodes.
+#
+# Fix has two parts, because (a) alone cannot undo state learned before this
+# script ever got a chance to run:
+#   (a) idempotently set accept_ra=0 and autoconf=0 directly on the VLAN
+#       interface - closes the race for any *future* reboot where OS-level
+#       bring-up ordering happens to go the unlucky way;
+#   (b) actively evict whatever RA-derived state may already be present
+#       right now - flush any global-scope IPv6 address and any IPv6 route
+#       through this device, leaving only its link-local address intact.
+# Runs on every convergence pass (harmless no-op once already clean), same
+# reasoning as the fib_multipath_hash_policy fix below: safe because this
+# script already re-asserts idempotent state like this on every container
+# restart, including the one right after every reboot this repo's own
+# shutdown/reconfigure/boot cycle causes.
+harden_vlan_interface_ipv6() {
+    local IFACE="$1"
+
+    if [[ -z "$IFACE" ]]; then
+        log WARN "harden_vlan_interface_ipv6: no VLAN interface given, skipping."
+        return 0
+    fi
+
+    log INFO "Hardening VLAN interface $IFACE against stray IPv6 SLAAC/RA state..."
+
+    set +e
+    sysctl -w "net.ipv6.conf.${IFACE}.accept_ra=0" >/dev/null 2>&1
+    sysctl -w "net.ipv6.conf.${IFACE}.autoconf=0" >/dev/null 2>&1
+
+    # scope global only - deliberately leaves the harmless, kernel-managed
+    # fe80::/64 link-local connected route alone. That route is a normal,
+    # expected side effect of the interface having any link-local address at
+    # all (which every interface always does) and isn't part of the bug
+    # being fixed here - only global-scope (default/RA-learned) routes are.
+    local STRAY_ROUTES
+    STRAY_ROUTES=$(ip -6 route show dev "$IFACE" scope global 2>/dev/null)
+    if [[ -n "$STRAY_ROUTES" ]]; then
+        log WARN "Found existing global-scope IPv6 route(s) via $IFACE - flushing (the VLAN interface must never carry default-route responsibility): $STRAY_ROUTES"
+        ip -6 route flush dev "$IFACE" scope global
+    fi
+
+    local STRAY_ADDRS
+    STRAY_ADDRS=$(ip -6 addr show dev "$IFACE" scope global 2>/dev/null | awk '/inet6/ {print $2}')
+    if [[ -n "$STRAY_ADDRS" ]]; then
+        log WARN "Found existing global-scope IPv6 address(es) on $IFACE - flushing (the VLAN interface should only ever carry a link-local IPv6 address): $STRAY_ADDRS"
+        ip -6 addr flush dev "$IFACE" scope global
+    fi
+    set -e
+
+    log INFO "VLAN interface $IFACE IPv6 hardening complete (accept_ra=0, autoconf=0, no global IPv6 address/route remaining)."
+}
+
 # === Function to push a NAT gateway default route ===
 #
 # Dedicated, simplified feature for "route all of this node's internet-bound
@@ -1651,6 +1725,7 @@ fi
 #     => No config-update, no reboot; just routes/firewall/iptables.
 if [[ "$VLAN_PRESENT" == true ]]; then
     log INFO "VLAN is attached and VPC state is satisfied (either disabled or already present). Skipping config-update and reboot."
+    harden_vlan_interface_ipv6 "$(get_vlan_interface_name)"
     push_route
     push_nat_gateway_route
     create_and_attach_firewall
