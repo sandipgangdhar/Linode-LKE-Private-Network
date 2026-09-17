@@ -74,8 +74,21 @@ RUN curl -LO "https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/sta
 # HANDOVER.md's own note, that team dropped this integration from their
 # roadmap) - re-check the pinned version against this class of gap
 # whenever NAT Fleet integration issues don't have an obvious cause.
+# Bumped v0.1.40 -> v0.1.82 (2026-09-17): v0.1.40 only fixed the multi-URL
+# failover *among the URLs configured in NATCTL_ROSTER_URL* (HANDOVER.md
+# section 11). It had no way to recover once every one of those configured
+# nodes was replaced by autoscale churn in a fully-elastic natctl-on-node
+# pool - confirmed live the same day (HANDOVER.md section 12): a pool with
+# no permanent floor nodes can eventually turn over every configured URL,
+# leaving the roster poll permanently, unrecoverably dead (not "until the
+# node comes back" - forever, until a human manually reconfigures it).
+# v0.1.82 (built from linode-nat-gateway-build's pure-nat-gateway branch,
+# commit d89027f) fixes this: every successful roster fetch now learns the
+# fleet's own current membership and persists it, trying learned URLs
+# before falling back to the originally configured ones - so the client
+# self-heals across full node turnover instead of going permanently stale.
 ARG CLIENT_AGENT_REPO=sandipgangdhar/linode-nat-gateway
-ARG CLIENT_AGENT_VERSION=v0.1.40
+ARG CLIENT_AGENT_VERSION=v0.1.82
 
 RUN --mount=type=secret,id=github_token,required=true \
     set -eu && \
