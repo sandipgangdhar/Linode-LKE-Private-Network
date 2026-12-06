@@ -7,7 +7,7 @@
 # or MAX_AUTO_RELEASE_PER_RUN).
 #
 # Gated by ENABLE_IP_RECONCILER in the vlan-manager-config ConfigMap -
-# conditionally applied by 00-Orchestration-Script.sh, same pattern as its
+# conditionally applied by 00-Orchestration-script.sh, same pattern as its
 # other optional add-ons.
 #
 # -----------------------------------------------------
@@ -92,6 +92,12 @@ spec:
                     configMapKeyRef:
                       name: vlan-manager-config
                       key: SUBNET
+                - name: VLAN_GATEWAY_IP
+                  valueFrom:
+                    configMapKeyRef:
+                      name: vlan-manager-config
+                      key: VLAN_GATEWAY_IP
+                      optional: true
                 - name: LINODE_API_KEY
                   valueFrom:
                     secretKeyRef:

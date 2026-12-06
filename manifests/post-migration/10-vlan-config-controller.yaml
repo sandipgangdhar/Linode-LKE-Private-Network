@@ -99,8 +99,11 @@ spec:
               cp --dereference /root/scripts/07-vlan-config-controller-scripts.sh /tmp/controller.sh
               chmod +x /tmp/controller.sh
 
-              # Start controller loop
-              /tmp/controller.sh
+              # Start controller loop. exec, so the controller is PID 1 and
+              # receives SIGTERM on pod deletion (bash as PID 1 ignores it):
+              # it then hands back jobs it claimed but has not started and
+              # releases its leader lock instead of being SIGKILLed later.
+              exec /tmp/controller.sh
 
           env:
             - name: LINODE_API_KEY

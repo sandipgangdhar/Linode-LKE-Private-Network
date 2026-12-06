@@ -226,7 +226,19 @@ prune_finished_workers() {
     done
   fi
   WORKER_PIDS=("${still_running[@]}")
+  for pid in "${!WORKER_KEY[@]}"; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      unset "WORKER_KEY[$pid]"
+    fi
+  done
 }
+
+# Worker bookkeeping, shared by prune_finished_workers/dispatch_jobs and the
+# main loop. WORKER_KEY maps a worker PID to the job key it is processing, so
+# a later poll never starts a second worker for a job this replica is still on.
+declare -a WORKER_PIDS=()
+declare -A WORKER_KEY=()
+declare -A OFFLINE_CHECKED_AT=()
 
 # ------------------------------------------------------------
 # Wait for a Linode instance to reach a desired status, up to a timeout.
@@ -281,41 +293,273 @@ update_job_status() {
 # a fresh pending job on its own for a genuinely transient failure).
 # ------------------------------------------------------------
 mark_job_failed() {
-  local ep="$1" key_raw="$2" current_value="$3" reason="$4"
+  local ep="$1" key_raw="$2" current_value="$3" reason="$4" code="${5:-}"
   local failed_value
   failed_value=$(echo "$current_value" | jq \
     --arg reason "$reason" \
+    --arg code "$code" \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '.status = "failed" | .failure_reason = $reason | .failed_at = $ts')
+    '.status = "failed" | .failure_reason = $reason | .failed_at = $ts
+     | (if $code == "" then del(.failure_code) else .failure_code = $code end)')
   update_job_status "$ep" "$key_raw" "$failed_value"
 }
 
 # ------------------------------------------------------------
 # Process single job
 # ------------------------------------------------------------
+# ------------------------------------------------------------
+# Interface generations (see the long comment in 02-script-vlan-attach.sh).
+# A job carries `interface_generation`; a job without it predates Linode
+# Interfaces support and is always legacy_config.
+#   legacy_config: `interfaces` = the full desired list -> one config-update.
+#   linode:        `add_interfaces` = Linode Interface objects to POST, one
+#                  by one, while the instance is offline. Idempotent: an
+#                  object already present (same VLAN label+IP / any VPC) is
+#                  skipped, so a re-run after a controller crash is safe.
+# ------------------------------------------------------------
+LINODE_IFACES_JQ_NORMALIZE='def norm_linode_ifaces:
+  (if type == "array" then
+     [ .[] | if (type == "object" and has("interfaces")) then (.interfaces | if type == "array" then .[] else . end) else . end ]
+   elif (type == "object" and has("interfaces")) then (.interfaces // [])
+   else [] end)
+  | map(select(type == "object"))
+  | map(
+      if .vlan != null then {purpose: "vlan", id: .id, label: .vlan.vlan_label, ipam_address: .vlan.ipam_address}
+      elif .vpc != null then {purpose: "vpc", id: .id, subnet_id: .vpc.subnet_id}
+      elif .public != null then {purpose: "public", id: .id}
+      else empty end);'
+
+# Direct Linode API call (curl). Used for everything Linode-Interfaces
+# related instead of linode-cli, whose --json output is filtered through
+# its bundled API model: fields it doesn't know about (or chooses to hide,
+# e.g. vpc.subnet_id - confirmed live) are silently dropped, and the CLI
+# version inside the image is not pinned. A silently-missing
+# interface_generation or vlan.ipam_address would be read as "legacy" /
+# "no VLAN" - exactly the misreads that lead to duplicate IPs.
+# Usage: linode_api METHOD /path [json-body]. Prints the response body;
+# returns 0 only for an HTTP 2xx.
+LINODE_API_BASE="${LINODE_API_BASE:-https://api.linode.com/v4}"
+linode_api() {
+  local method="$1" path="$2" body="${3:-}" out code
+  local -a args=(-sS --max-time 30 -X "$method"
+    -H "Authorization: Bearer ${LINODE_API_KEY}"
+    -H "Content-Type: application/json"
+    -w $'\n%{http_code}')
+  [[ -n "$body" ]] && args+=(-d "$body")
+  out="$(curl "${args[@]}" "${LINODE_API_BASE}${path}" 2>/dev/null)" || return 1
+  code="${out##*$'\n'}"
+  printf '%s' "${out%$'\n'*}"
+  [[ "$code" =~ ^2[0-9][0-9]$ ]]
+}
+
+BOOT_RETRIES="${BOOT_RETRIES:-5}"
+# A "processing" job this old has no live worker (a worker's lifetime is
+# bounded by two JOB_WAIT_TIMEOUT_SECONDS waits plus a few API calls) - its
+# controller died mid-job. Without recovery the instance could stay powered
+# off forever. See recover_stale_processing_job().
+STALE_PROCESSING_SECONDS="${STALE_PROCESSING_SECONDS:-$(( JOB_WAIT_TIMEOUT_SECONDS * 2 + 300 ))}"
+
+# Prints the instance's current Linode Interfaces, normalized. rc 1 on error.
+get_linode_interfaces_normalized() {
+  local id="$1" raw attempt
+  for attempt in 1 2 3; do
+    if raw="$(linode_api GET "/linode/instances/${id}/interfaces")" \
+       && jq -ce "${LINODE_IFACES_JQ_NORMALIZE} norm_linode_ifaces" <<<"$raw" 2>/dev/null; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+# Applies the job's interface change to an OFFLINE instance. On any error
+# sets APPLY_ERR to the reason and returns 1 (never pretends success).
+# (Not returned on stdout: log() writes to stdout too.)
+apply_job_interfaces() {
+  APPLY_ERR=""
+  local value="$1" id gen
+  id="$(jq -r '.linode_id' <<<"$value")"
+  gen="$(jq -r '.interface_generation // "legacy_config"' <<<"$value")"
+
+  if [[ "$gen" == "linode" ]]; then
+    local adds n i item current label ip subnet existing out
+    adds="$(jq -c '.add_interfaces // []' <<<"$value")"
+    n="$(jq 'length' <<<"$adds")"
+    if [[ "$n" -eq 0 ]]; then
+      APPLY_ERR="linode-generation job has no add_interfaces"
+      return 1
+    fi
+    for ((i = 0; i < n; i++)); do
+      item="$(jq -c ".[$i]" <<<"$adds")"
+      if ! current="$(get_linode_interfaces_normalized "$id")"; then
+        APPLY_ERR="could not list Linode Interfaces of $id"
+        return 1
+      fi
+      if jq -e '.vlan != null' <<<"$item" >/dev/null; then
+        label="$(jq -r '.vlan.vlan_label' <<<"$item")"
+        ip="$(jq -r '.vlan.ipam_address' <<<"$item")"
+        existing="$(jq -r --arg l "$label" '[.[] | select(.purpose=="vlan" and .label==$l) | .ipam_address] | .[0] // empty' <<<"$current")"
+        if [[ -n "$existing" ]]; then
+          if [[ "$existing" == "$ip" ]]; then
+            log INFO "Linode $id already has VLAN interface $label/$ip - skipping add (idempotent re-run)."
+            continue
+          fi
+          APPLY_ERR="Linode $id already has a VLAN interface on $label with a different address ($existing, wanted $ip)"
+          return 1
+        fi
+        if [[ "$(jq 'length' <<<"$current")" -ge 3 ]]; then
+          APPLY_ERR="Linode $id already has 3 interfaces (Linode Interfaces maximum) - cannot add VLAN"
+          return 1
+        fi
+        log INFO "Adding Linode Interface VLAN $label ($ip) to Linode $id"
+        if ! out="$(linode_api POST "/linode/instances/${id}/interfaces" "$(jq -nc --arg l "$label" --arg ip "$ip" '{vlan:{vlan_label:$l, ipam_address:$ip}}')")"; then
+          APPLY_ERR="interface-add (vlan) failed: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+          return 1
+        fi
+      elif jq -e '.vpc != null' <<<"$item" >/dev/null; then
+        subnet="$(jq -r '.vpc.subnet_id' <<<"$item")"
+        if jq -e 'any(.[]; .purpose=="vpc")' <<<"$current" >/dev/null; then
+          log INFO "Linode $id already has a VPC interface - skipping add (one VPC interface per Linode)."
+          continue
+        fi
+        if [[ "$(jq 'length' <<<"$current")" -ge 3 ]]; then
+          APPLY_ERR="Linode $id already has 3 interfaces (Linode Interfaces maximum) - cannot add VPC"
+          return 1
+        fi
+        log INFO "Adding Linode Interface VPC subnet $subnet to Linode $id"
+        if ! out="$(linode_api POST "/linode/instances/${id}/interfaces" "$(jq -nc --argjson s "$subnet" '{vpc:{subnet_id:$s}}')")"; then
+          APPLY_ERR="interface-add (vpc) failed: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+          return 1
+        fi
+      else
+        APPLY_ERR="unsupported add_interfaces entry: $item"
+        return 1
+      fi
+    done
+    # Verify: every requested VLAN is now present.
+    if ! current="$(get_linode_interfaces_normalized "$id")"; then
+      APPLY_ERR="could not re-list Linode Interfaces of $id for verification"
+      return 1
+    fi
+    if ! jq -e --argjson adds "$adds" '. as $cur | all($adds[] | select(.vlan != null); .vlan as $v | any($cur[]; .purpose=="vlan" and .label==$v.vlan_label and .ipam_address==$v.ipam_address))' <<<"$current" >/dev/null; then
+      APPLY_ERR="verification failed: requested VLAN interface not present after interface-add"
+      return 1
+    fi
+    return 0
+  fi
+
+  local config_id interfaces out
+  config_id="$(jq -r '.current_config_id' <<<"$value")"
+  interfaces="$(jq -c '.interfaces' <<<"$value")"
+  if ! out="$(linode-cli linodes config-update "$id" "$config_id" --interfaces "$interfaces" --json 2>&1)"; then
+    APPLY_ERR="config-update failed: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+    return 1
+  fi
+
+  # Verify against the raw API (not the CLI's filtered output): every
+  # requested VLAN (label + IP) and VPC (subnet) must now be on the profile.
+  local cfg
+  if ! cfg="$(linode_api GET "/linode/instances/${id}/configs/${config_id}")"; then
+    APPLY_ERR="could not re-read config $config_id of $id for verification"
+    return 1
+  fi
+  if ! jq -e --argjson want "$interfaces" '(.interfaces // []) as $cur
+      | all($want[];
+          if .purpose == "vlan" then . as $w | any($cur[]; .purpose=="vlan" and .label==$w.label and .ipam_address==$w.ipam_address)
+          elif .purpose == "vpc" then . as $w | any($cur[]; .purpose=="vpc" and .subnet_id==$w.subnet_id)
+          else true end)' <<<"$cfg" >/dev/null 2>&1; then
+    APPLY_ERR="verification failed: config $config_id does not carry every requested VLAN/VPC interface after config-update"
+    return 1
+  fi
+  return 0
+}
+
+# Boots the instance (retrying). rc 1 if every attempt failed.
+boot_linode() {
+  local value="$1" id gen config_id attempt
+  id="$(jq -r '.linode_id' <<<"$value")"
+  gen="$(jq -r '.interface_generation // "legacy_config"' <<<"$value")"
+  config_id="$(jq -r '.current_config_id // empty' <<<"$value")"
+  for ((attempt = 1; attempt <= BOOT_RETRIES; attempt++)); do
+    if [[ "$gen" == "legacy_config" && -n "$config_id" && "$config_id" != "null" ]]; then
+      linode-cli linodes boot "$id" --config_id "$config_id" >/dev/null 2>&1 && return 0
+    else
+      linode-cli linodes boot "$id" >/dev/null 2>&1 && return 0
+    fi
+    log WARN "boot of Linode $id failed (attempt $attempt/$BOOT_RETRIES) - retrying..."
+    sleep 5
+  done
+  return 1
+}
+
+# Seconds since an ISO-8601 UTC timestamp; prints nothing if unparsable.
+seconds_since() {
+  local ts="$1" ts_epoch
+  ts_epoch="$(date -u -d "$ts" +%s 2>/dev/null)" || return 0
+  echo $(( $(date -u +%s) - ts_epoch ))
+}
+
+# A "processing" job is eligible for recovery only if it records when it
+# entered processing and that was more than STALE_PROCESSING_SECONDS ago.
+is_stale_processing_job() {
+  local value="$1" ts age
+  [[ "$(jq -r '.status' <<<"$value")" == "processing" ]] || return 1
+  ts="$(jq -r '.processing_at // empty' <<<"$value")"
+  [[ -n "$ts" ]] || return 1
+  age="$(seconds_since "$ts")"
+  [[ "$age" =~ ^[0-9]+$ ]] && (( age > STALE_PROCESSING_SECONDS ))
+}
+
+# A job that failed with failure_code "offline_timeout" was never seen
+# offline by this controller: it gave up waiting for vlan-manager to power
+# the node off, or recovered a stale job whose node was still running. If the
+# node powers off anyway after that (serialized_shutdown can wait on its
+# reboot lock longer than JOB_WAIT_TIMEOUT_SECONDS), nothing would ever boot
+# it again. Such a job is resumed (apply + boot) if the instance is offline
+# and the failure is younger than OFFLINE_TIMEOUT_RECOVERY_SECONDS.
+OFFLINE_TIMEOUT_RECOVERY_SECONDS="${OFFLINE_TIMEOUT_RECOVERY_SECONDS:-$STALE_PROCESSING_SECONDS}"
+# Linode API checks for such jobs are rate-limited per job to one per this many seconds.
+OFFLINE_TIMEOUT_CHECK_INTERVAL="${OFFLINE_TIMEOUT_CHECK_INTERVAL:-30}"
+
+is_recoverable_offline_timeout_job() {
+  local value="$1" ts age
+  [[ "$(jq -r '.status' <<<"$value")" == "failed" ]] || return 1
+  [[ "$(jq -r '.failure_code // empty' <<<"$value")" == "offline_timeout" ]] || return 1
+  ts="$(jq -r '.failed_at // empty' <<<"$value")"
+  [[ -n "$ts" ]] || return 1
+  age="$(seconds_since "$ts")"
+  [[ "$age" =~ ^[0-9]+$ ]] && (( age <= OFFLINE_TIMEOUT_RECOVERY_SECONDS ))
+}
+
+get_linode_status() {
+  linode-cli linodes view "$1" --json 2>/dev/null | jq -r '.[0].status // empty'
+}
+
 process_job() {
   EP="$1"
   KEY_RAW="$2"
   VALUE_RAW="$3"
 
+  local GEN STATUS_IN
   LINODE_ID=$(echo "$VALUE_RAW" | jq -r '.linode_id')
   CONFIG_ID=$(echo "$VALUE_RAW" | jq -r '.current_config_id')
-  INTERFACES=$(echo "$VALUE_RAW" | jq '.interfaces')
+  GEN=$(echo "$VALUE_RAW" | jq -r '.interface_generation // "legacy_config"')
+  STATUS_IN=$(echo "$VALUE_RAW" | jq -r '.status')
 
   if [[ -z "$LINODE_ID" || "$LINODE_ID" == "null" ]]; then
     log INFO "Invalid linode_id. Skipping."
     return
   fi
 
-  if [[ -z "$CONFIG_ID" || "$CONFIG_ID" == "null" ]]; then
+  if [[ "$GEN" != "linode" && ( -z "$CONFIG_ID" || "$CONFIG_ID" == "null" ) ]]; then
     log INFO "Invalid config_id. Skipping."
     return
   fi
 
-  log INFO "Attempting to mark job $LINODE_ID as processing"
+  log INFO "Attempting to mark job $LINODE_ID as processing (generation=$GEN, from status=$STATUS_IN)"
 
   # -------------------------------
-  # Atomic pending → processing
+  # Atomic pending → processing (or stale processing → processing)
   # -------------------------------
   # NOTE: compute the "processing" JSON as its own variable first, rather
   # than nesting a `jq '.status=\"processing\"'` filter directly inside this
@@ -327,7 +571,9 @@ process_job() {
   # were interrupted before reaching the later "completed" write, since an
   # empty status can never match "pending" again). Hoisting this out avoids
   # the nested-quoting entirely.
-  PROCESSING_VALUE="$(echo "$VALUE_RAW" | jq '.status = "processing"')"
+  PROCESSING_VALUE="$(echo "$VALUE_RAW" | jq -c --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg pod "$POD_NAME" \
+    '.status = "processing" | .phase = "awaiting_offline" | .processing_at = $ts | .processing_by = $pod
+     | del(.failure_reason, .failure_code, .failed_at)')"
   if [[ -z "$PROCESSING_VALUE" ]]; then
     log ERROR "Failed to construct 'processing' status JSON for $LINODE_ID (jq error). Skipping this cycle."
     return 1
@@ -356,6 +602,34 @@ process_job() {
     return
   fi
 
+  if [[ "$STATUS_IN" == "processing" ]]; then
+    # Stale-job recovery. If the instance is already running, the dead
+    # worker got at least as far as booting it - there is nothing safe to
+    # redo here (re-applying needs it offline, and we must never power off
+    # a node ourselves). Mark failed; vlan-manager on that node re-checks
+    # and resubmits if the change is genuinely missing.
+    local cur_status
+    cur_status="$(linode-cli linodes view "$LINODE_ID" --json 2>/dev/null | jq -r '.[0].status // empty')"
+    if [[ "$cur_status" != "offline" ]]; then
+      log WARN "Recovered stale processing job for Linode $LINODE_ID, but the instance is '$cur_status' (not offline) - marking failed; vlan-manager will re-check the node."
+      # Same code as a normal offline timeout: if vlan-manager's (late)
+      # shutdown lands after this, the node is resumed instead of left off.
+      mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "stale processing job recovered; instance was $cur_status" "offline_timeout"
+      return 1
+    fi
+    log WARN "Recovered stale processing job for Linode $LINODE_ID (instance offline) - resuming."
+  elif [[ "$STATUS_IN" == "failed" ]]; then
+    # Offline-timeout recovery (see is_recoverable_offline_timeout_job).
+    local cur_status
+    cur_status="$(get_linode_status "$LINODE_ID")"
+    if [[ "$cur_status" != "offline" ]]; then
+      log WARN "Offline-timeout job for Linode $LINODE_ID: instance is '$cur_status', not offline - leaving it failed."
+      mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "timeout waiting for offline (recovery re-check: instance $cur_status)" "offline_timeout_rechecked"
+      return 1
+    fi
+    log WARN "Linode $LINODE_ID powered off after its job had timed out waiting for offline - resuming that job (apply + boot)."
+  fi
+
   log INFO "Waiting up to ${JOB_WAIT_TIMEOUT_SECONDS}s for Linode $LINODE_ID to become offline"
 
   # ---------------------------------------
@@ -363,18 +637,36 @@ process_job() {
   # ---------------------------------------
   if ! wait_for_linode_status "$LINODE_ID" "offline" "$JOB_WAIT_TIMEOUT_SECONDS"; then
     log ERROR "Linode $LINODE_ID did not reach 'offline' within ${JOB_WAIT_TIMEOUT_SECONDS}s - giving up on this job so other queued nodes aren't blocked behind it. Marking failed; needs manual investigation (see docs/TROUBLESHOOTING.md). No config change was made to this instance."
-    mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "timeout waiting for offline"
+    mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "timeout waiting for offline" "offline_timeout"
     return 1
   fi
 
-  log INFO "Updating config $CONFIG_ID for Linode $LINODE_ID"
+  # Offline: record that the change is now being applied. vlan-manager
+  # treats "processing + awaiting_offline" as "the controller is waiting for
+  # me to power off" (it finishes the shutdown after a restart) and
+  # "processing + applying" as "hands off, wait".
+  PROCESSING_VALUE="$(jq -c '.phase = "applying"' <<<"$PROCESSING_VALUE")"
+  update_job_status "$EP" "$KEY_RAW" "$PROCESSING_VALUE"
 
-  linode-cli linodes config-update "$LINODE_ID" "$CONFIG_ID" \
-    --interfaces "$INTERFACES" >/dev/null
+  log INFO "Applying interface change to Linode $LINODE_ID (generation=$GEN)"
+
+  # The instance is OFFLINE from here on. Whatever happens with the
+  # interface change, it MUST be booted again - a failed apply used to be
+  # ignored (job marked completed); now it is recorded as failed, but the
+  # node is still brought back on its previous, unchanged interfaces.
+  APPLY_ERR=""
+  if ! apply_job_interfaces "$VALUE_RAW"; then
+    APPLY_ERR="${APPLY_ERR:-unknown error}"
+    log ERROR "Interface change FAILED for Linode $LINODE_ID: $APPLY_ERR - booting it back on its existing interfaces."
+  fi
 
   log INFO "Booting Linode $LINODE_ID"
 
-  linode-cli linodes boot "$LINODE_ID" --config "$CONFIG_ID" >/dev/null
+  if ! boot_linode "$VALUE_RAW"; then
+    log ERROR "Boot of Linode $LINODE_ID FAILED after $BOOT_RETRIES attempts - the instance is OFFLINE and needs manual action (linode-cli linodes boot $LINODE_ID)."
+    mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "boot failed - instance offline${APPLY_ERR:+; apply error: $APPLY_ERR}"
+    return 1
+  fi
 
   log INFO "Waiting up to ${JOB_WAIT_TIMEOUT_SECONDS}s for Linode $LINODE_ID to become running"
 
@@ -385,20 +677,146 @@ process_job() {
   # config-update/boot again blindly.
   if ! wait_for_linode_status "$LINODE_ID" "running" "$JOB_WAIT_TIMEOUT_SECONDS"; then
     log WARN "Linode $LINODE_ID did not reach 'running' within ${JOB_WAIT_TIMEOUT_SECONDS}s. Config change and boot were already issued - the node may still come up shortly on its own. Marking failed for visibility; needs manual verification (see docs/TROUBLESHOOTING.md)."
-    mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "timeout waiting for running (config already applied, boot already triggered)"
+    mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "timeout waiting for running (config already applied, boot already triggered)${APPLY_ERR:+; apply error: $APPLY_ERR}"
+    return 1
+  fi
+
+  if [[ -n "$APPLY_ERR" ]]; then
+    mark_job_failed "$EP" "$KEY_RAW" "$PROCESSING_VALUE" "interface change failed (instance booted on previous interfaces): $APPLY_ERR"
     return 1
   fi
 
   # ---------------------------------------
   # Mark completed
   # ---------------------------------------
-  FINAL_VALUE=$(echo "$VALUE_RAW" | jq '.status="completed"')
+  FINAL_VALUE=$(echo "$PROCESSING_VALUE" | jq -c --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '.status="completed" | .completed_at = $ts | del(.phase)')
 
   curl -s -X POST "$EP/v3/kv/put" \
     -H "Content-Type: application/json" \
     -d "{\"key\":\"$(b64 "$KEY_RAW")\",\"value\":\"$(b64 "$FINAL_VALUE")\"}" >/dev/null
 
   log INFO "Job completed for $LINODE_ID"
+}
+
+# ------------------------------------------------------------
+# One dispatch pass over a get_jobs response: start a background process_job
+# worker for every eligible job this replica is not already working on,
+# throttled to MAX_CONCURRENT_JOBS.
+#
+# The main loop calls this on every poll while it holds the leader lock,
+# including while earlier workers are still running. It used to be one batch
+# per lock hold - the loop waited for every worker of a poll before polling
+# again - so a job written mid-batch sat "pending" (its node already powered
+# off by vlan-manager) until the whole batch finished. Seen live on fresh LKE
+# Standard and LKE-E onboarding: the 2nd/3rd node of a pool stayed offline
+# minutes longer than the 1st. Starting jobs while others run is safe for the
+# same reason MAX_CONCURRENT_JOBS is: each worker claims its job with a
+# pending -> processing CAS, so a duplicate start just loses that CAS.
+#
+# IMPORTANT: acquire_lock has its own background job (keepalive_lease) that
+# never exits on its own. A bare `wait` / `wait -n` / `jobs -rp` would block
+# on THAT job too and deadlock the controller, so only the explicitly tracked
+# WORKER_PIDS are ever waited on.
+# ------------------------------------------------------------
+job_in_flight() {
+  local key="$1" pid
+  for pid in "${!WORKER_KEY[@]}"; do
+    if [[ "${WORKER_KEY[$pid]}" == "$key" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+dispatch_jobs() {
+  local EP="$1" RESPONSE="$2"
+  local ITEM KEY_RAW VALUE_RAW STATUS NOW_TS
+
+  while IFS= read -r ITEM; do
+    [[ -z "$ITEM" ]] && continue
+    KEY_RAW=$(echo "$ITEM" | jq -r '.key | @base64d')
+    VALUE_RAW=$(echo "$ITEM" | jq -r '.value | @base64d')
+
+    if job_in_flight "$KEY_RAW"; then
+      continue
+    fi
+
+    STATUS=$(echo "$VALUE_RAW" | jq -r '.status')
+
+    if [[ "$STATUS" != "pending" ]]; then
+      if is_stale_processing_job "$VALUE_RAW"; then
+        log WARN "Found a stale 'processing' job ($KEY_RAW, older than ${STALE_PROCESSING_SECONDS}s) - its worker died mid-job. Recovering."
+      elif is_recoverable_offline_timeout_job "$VALUE_RAW"; then
+        NOW_TS=$(date +%s)
+        if (( NOW_TS - ${OFFLINE_CHECKED_AT[$KEY_RAW]:-0} < OFFLINE_TIMEOUT_CHECK_INTERVAL )); then
+          continue
+        fi
+        OFFLINE_CHECKED_AT[$KEY_RAW]=$NOW_TS
+        if [[ "$(get_linode_status "$(jq -r '.linode_id' <<<"$VALUE_RAW")")" != "offline" ]]; then
+          continue
+        fi
+        log WARN "Found an offline-timeout job ($KEY_RAW) whose instance is now offline - recovering."
+      else
+        continue
+      fi
+    fi
+
+    # Throttle: block here (on our own tracked worker PIDs only) until a
+    # concurrency slot frees up.
+    prune_finished_workers
+    while (( ${#WORKER_PIDS[@]} >= MAX_CONCURRENT_JOBS )); do
+      wait -n "${WORKER_PIDS[@]}" 2>/dev/null || true
+      prune_finished_workers
+    done
+
+    (
+      if ! process_job "$EP" "$KEY_RAW" "$VALUE_RAW"; then
+        log WARN "process_job failed or timed out for a job - see prior log lines for which Linode ID and why."
+      fi
+    ) &
+    WORKER_PIDS+=("$!")
+    WORKER_KEY[$!]="$KEY_RAW"
+  done < <(echo "$RESPONSE" | jq -c '.kvs[]? // empty')
+}
+
+# ------------------------------------------------------------
+# On graceful shutdown: hand back to "pending" every job this replica
+# claimed but has not started changing (phase awaiting_offline, claimed by
+# this pod), so the other replica picks it up within seconds instead of
+# after STALE_PROCESSING_SECONDS. Nothing has been applied to such a node
+# yet, so redoing the job from the start is safe. A job already in phase
+# "applying" is left alone (stale recovery handles it, as before). The CAS
+# on the exact current value means a job that moved on in the meantime is
+# never touched. Found live: deleting the controller pod that held a job
+# left the node (already powered off by vlan-manager) offline until stale
+# recovery - up to 15 min - which any controller rollout during a scale-up
+# would also cause.
+# ------------------------------------------------------------
+hand_back_unstarted_jobs() {
+  local EP="$1" key resp v64 val pend
+  [[ -z "$EP" ]] && return 0
+  for key in "${WORKER_KEY[@]}"; do
+    resp="$(curl -s --max-time 5 -X POST "$EP/v3/kv/range" \
+      -H "Content-Type: application/json" \
+      -d "{\"key\":\"$(b64 "$key")\"}")" || continue
+    v64="$(jq -r '.kvs[0].value // empty' <<<"$resp" 2>/dev/null)"
+    [[ -z "$v64" ]] && continue
+    val="$(printf '%s' "$v64" | base64 -d 2>/dev/null)" || continue
+    if ! jq -e --arg pod "$POD_NAME" \
+        '.status == "processing" and .phase == "awaiting_offline" and .processing_by == $pod' \
+        <<<"$val" >/dev/null 2>&1; then
+      continue
+    fi
+    pend="$(jq -c '.status = "pending" | del(.phase, .processing_at, .processing_by)' <<<"$val")" || continue
+    resp="$(curl -s --max-time 5 -X POST "$EP/v3/kv/txn" \
+      -H "Content-Type: application/json" \
+      -d "{\"compare\":[{\"target\":\"VALUE\",\"key\":\"$(b64 "$key")\",\"value\":\"$v64\"}],
+           \"success\":[{\"request_put\":{\"key\":\"$(b64 "$key")\",\"value\":\"$(b64 "$pend")\"}}],
+           \"failure\":[]}")" || continue
+    if jq -e '.succeeded == true' <<<"$resp" >/dev/null 2>&1; then
+      log INFO "Shutting down: handed job $key back to pending (nothing applied yet) for the other replica."
+    fi
+  done
 }
 
 # ------------------------------------------------------------
@@ -424,12 +842,26 @@ log INFO "ETCD_ENDPOINTS=$ETCD_ENDPOINTS"
 # acquire_lock/release_lock is the real guarantee for cases this can't run
 # at all (SIGKILL, OOM-kill, node failure).
 CURRENT_EP=""
+CLEANED_UP=false
 cleanup_on_exit() {
+  [[ "$CLEANED_UP" == "true" ]] && return 0
+  CLEANED_UP=true
+  # Stop our workers first so none moves a job on while it is handed back
+  # (they would die with the container anyway once this script exits).
+  if (( ${#WORKER_PIDS[@]} > 0 )); then
+    kill "${WORKER_PIDS[@]}" 2>/dev/null || true
+  fi
+  hand_back_unstarted_jobs "${CURRENT_EP:-$(get_healthy_etcd || true)}"
   if [[ -n "$CURRENT_EP" ]]; then
     release_lock "$CURRENT_EP"
   fi
 }
-trap cleanup_on_exit EXIT INT TERM
+trap cleanup_on_exit EXIT
+trap 'exit 143' INT TERM
+
+# The lock is held from the first poll that finds work until this replica's
+# last worker finishes; every poll in between can start newly written jobs.
+HAVE_LOCK=false
 
 while true; do
 
@@ -439,11 +871,14 @@ while true; do
     sleep 5
     continue
   fi
-  CURRENT_EP="$EP"
 
-  if ! acquire_lock "$EP"; then
-    sleep 3
-    continue
+  if [[ "$HAVE_LOCK" != "true" ]]; then
+    if ! acquire_lock "$EP"; then
+      sleep 3
+      continue
+    fi
+    HAVE_LOCK=true
+    CURRENT_EP="$EP"
   fi
 
   RESPONSE=$(get_jobs "$EP")
@@ -451,77 +886,31 @@ while true; do
   # NOTE: etcd's v3 JSON gateway omits the "count" field entirely (proto3
   # default-value omission) rather than sending "count":"0" when a range
   # query matches zero keys - so `.count` came back as jq's `null`, not the
-  # string "0", and `[[ "$COUNT" == "0" ]]` never matched. That meant every
-  # single idle poll (the common case) fell through to `jq -c '.kvs[]'` on a
-  # response with no `.kvs` key at all, producing "Cannot iterate over null"
-  # once per poll cycle. The `// "0"` / `// empty` fallbacks below handle a
-  # missing field the same as an explicit zero/empty result.
+  # string "0". The `// "0"` fallback handles a missing field the same as an
+  # explicit zero.
   COUNT=$(echo "$RESPONSE" | jq -r '.count // "0"')
 
-  if [[ "$COUNT" == "0" ]]; then
-    release_lock "$EP"
-    CURRENT_EP=""
-    sleep 5
+  # NOTE: no `set -e` in this loop and every job runs in its own background
+  # subshell, so a single job's failure can no longer take down the whole
+  # controller or leak the leader lock. A failed job just stays
+  # pending/processing and is retried on a later poll (by this replica or
+  # another).
+  if [[ "$COUNT" != "0" ]]; then
+    dispatch_jobs "$EP" "$RESPONSE"
+  fi
+
+  prune_finished_workers
+  if (( ${#WORKER_PIDS[@]} > 0 )); then
+    sleep 3
     continue
   fi
 
-  # NOTE: process substitution (< <(...)) instead of piping into the while
-  # loop - keeps the loop in the current shell rather than a subshell, and
-  # combined with dropping `set -e` above, a single job's failure can no
-  # longer take down the whole controller or leak the leader lock. A failed
-  # job just stays pending/processing and gets retried on a later iteration
-  # (by this replica or another).
-  #
-  # Jobs are launched in the background, up to MAX_CONCURRENT_JOBS at once,
-  # rather than one at a time - see the MAX_CONCURRENT_JOBS comment near the
-  # top of this file for why that's safe (per-job etcd CAS already prevents
-  # double-processing regardless of how many run concurrently).
-  #
-  # IMPORTANT: acquire_lock already has its own background job running -
-  # keepalive_lease, which loops forever until release_lock explicitly kills
-  # it. A bare `wait` / `wait -n` / `jobs -rp` with no PID arguments would
-  # count or block on THAT job too, and since it never exits on its own,
-  # that would deadlock this controller on the very first job it ever
-  # processes. So we track our own worker PIDs explicitly in WORKER_PIDS and
-  # only ever throttle/wait on those specific PIDs, never on "all background
-  # jobs of this shell."
-  declare -a WORKER_PIDS=()
-
-  while IFS= read -r ITEM; do
-    KEY_RAW=$(echo "$ITEM" | jq -r '.key | @base64d')
-    VALUE_RAW=$(echo "$ITEM" | jq -r '.value | @base64d')
-
-    STATUS=$(echo "$VALUE_RAW" | jq -r '.status')
-
-    if [[ "$STATUS" != "pending" ]]; then
-      continue
-    fi
-
-    # Throttle: block here (on our own tracked worker PIDs only) until a
-    # concurrency slot frees up.
-    prune_finished_workers
-    while (( ${#WORKER_PIDS[@]} >= MAX_CONCURRENT_JOBS )); do
-      wait -n "${WORKER_PIDS[@]}" 2>/dev/null || true
-      prune_finished_workers
-    done
-
-    (
-      if ! process_job "$EP" "$KEY_RAW" "$VALUE_RAW"; then
-        log WARN "process_job failed or timed out for a job - see prior log lines for which Linode ID and why."
-      fi
-    ) &
-    WORKER_PIDS+=("$!")
-  done < <(echo "$RESPONSE" | jq -c '.kvs[]? // empty')
-
-  # Let every worker launched this cycle finish (by PID, never a bare
-  # `wait`) before releasing the lock and starting the next poll.
-  if (( ${#WORKER_PIDS[@]} > 0 )); then
-    for pid in "${WORKER_PIDS[@]}"; do
-      wait "$pid" 2>/dev/null || true
-    done
-  fi
-
-  release_lock "$EP"
+  release_lock "$CURRENT_EP"
+  HAVE_LOCK=false
   CURRENT_EP=""
-  sleep 3
+  if [[ "$COUNT" == "0" ]]; then
+    sleep 5
+  else
+    sleep 3
+  fi
 done

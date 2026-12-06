@@ -128,13 +128,124 @@ try:
     ip = ipaddress.ip_address(sys.argv[1])
     net = ipaddress.ip_network(sys.argv[2], strict=False)
     reserved = {net.network_address, net.broadcast_address}
-    hosts = list(net.hosts())
-    if hosts:
-        reserved.add(hosts[0])
+    gw = sys.argv[3] if len(sys.argv) > 3 else ''
+    if gw:
+        reserved.add(ipaddress.ip_address(gw.split('/')[0]))
+    else:
+        hosts = list(net.hosts())
+        if hosts:
+            reserved.add(hosts[0])
     sys.exit(0 if ip in reserved else 1)
 except Exception:
     sys.exit(2)
-" "$1" "$2" 2>/dev/null
+" "$1" "$2" "${VLAN_GATEWAY_IP:-}" 2>/dev/null
+}
+
+# ------------------------------------------------------------
+# Linode-side scan: every VLAN IP actually attached to an instance in
+# $REGION, across BOTH interface generations (see the long comment in
+# 02-script-vlan-attach.sh):
+#   - legacy_config: config profiles' interfaces[] (purpose == "vlan")
+#   - linode:        /linode/instances/{id}/interfaces (.vlan.ipam_address);
+#                    their config profiles report "interfaces": null.
+#
+# FAIL-SAFE CONTRACT: prints bare IPs (one per line) and returns 0 ONLY if
+# every API call succeeded. Any failure returns 1 and the caller must not
+# release anything this run. A missed attachment here = an in-use IP
+# "confirmed orphaned" and handed to a second node (duplicate IP). That is
+# exactly what the old scan did on Linode-Interfaces nodes (it read only
+# config profiles, so every such node's IP looked orphaned), and also on
+# accounts with >100 Linodes (no --all-rows) or on any swallowed API error.
+# ------------------------------------------------------------
+LINODE_IFACES_JQ_NORMALIZE='def norm_linode_ifaces:
+  (if type == "array" then
+     [ .[] | if (type == "object" and has("interfaces")) then (.interfaces | if type == "array" then .[] else . end) else . end ]
+   elif (type == "object" and has("interfaces")) then (.interfaces // [])
+   else [] end)
+  | map(select(type == "object"))
+  | map(
+      if .vlan != null then {purpose: "vlan", id: .id, label: .vlan.vlan_label, ipam_address: .vlan.ipam_address}
+      elif .vpc != null then {purpose: "vpc", id: .id, subnet_id: .vpc.subnet_id}
+      elif .public != null then {purpose: "public", id: .id}
+      else empty end);'
+
+# Direct Linode API call (curl). Used for everything Linode-Interfaces
+# related instead of linode-cli, whose --json output is filtered through
+# its bundled API model: fields it doesn't know about (or chooses to hide,
+# e.g. vpc.subnet_id - confirmed live) are silently dropped, and the CLI
+# version inside the image is not pinned. A silently-missing
+# interface_generation or vlan.ipam_address would be read as "legacy" /
+# "no VLAN" - exactly the misreads that lead to duplicate IPs.
+# Usage: linode_api METHOD /path [json-body]. Prints the response body;
+# returns 0 only for an HTTP 2xx.
+LINODE_API_BASE="${LINODE_API_BASE:-https://api.linode.com/v4}"
+linode_api() {
+  local method="$1" path="$2" body="${3:-}" out code
+  local -a args=(-sS --max-time 30 -X "$method"
+    -H "Authorization: Bearer ${LINODE_API_KEY}"
+    -H "Content-Type: application/json"
+    -w $'\n%{http_code}')
+  [[ -n "$body" ]] && args+=(-d "$body")
+  out="$(curl "${args[@]}" "${LINODE_API_BASE}${path}" 2>/dev/null)" || return 1
+  code="${out##*$'\n'}"
+  printf '%s' "${out%$'\n'*}"
+  [[ "$code" =~ ^2[0-9][0-9]$ ]]
+}
+
+# Output: one "ip<TAB>vlan_label<TAB>linode_id" line per VLAN attachment.
+scan_linode_vlan_ips() {
+  local list='[]' page=1 pages=1 resp id gen raw cfgs
+  # Raw API (not linode-cli) so interface_generation can never be silently
+  # filtered out - see linode_api(). Every page must succeed.
+  while (( page <= pages )); do
+    resp="$(linode_api GET "/linode/instances?page=${page}&page_size=500")" || return 1
+    jq -e '(.data | type) == "array"' <<<"$resp" >/dev/null 2>&1 || return 1
+    pages="$(jq -r '.pages // 1' <<<"$resp")"
+    [[ "$pages" =~ ^[0-9]+$ ]] || return 1
+    list="$(jq -c --argjson acc "$list" '$acc + .data' <<<"$resp")"
+    page=$((page + 1))
+  done
+
+  while IFS=$'\t' read -r id gen; do
+    [[ -z "$id" ]] && continue
+    if [[ "$gen" == "linode" ]]; then
+      raw="$(linode_api GET "/linode/instances/${id}/interfaces")" || return 1
+      jq -er --arg id "$id" "${LINODE_IFACES_JQ_NORMALIZE} norm_linode_ifaces | map(select(.purpose == \"vlan\" and .ipam_address != null)) | .[] | [(.ipam_address | split(\"/\")[0]), (.label // \"\"), \$id] | @tsv" <<<"$raw" 2>/dev/null
+      # jq -e with zero output exits 4 - only a real parse failure (>1, !=4) is an error
+      [[ "${PIPESTATUS[0]}" -eq 0 || "${PIPESTATUS[0]}" -eq 4 ]] || return 1
+    else
+      # The raw /configs listing includes each profile's interfaces[].
+      cfgs="$(linode_api GET "/linode/instances/${id}/configs?page_size=500")" || return 1
+      jq -e '(.data | type) == "array"' <<<"$cfgs" >/dev/null 2>&1 || return 1
+      jq -r --arg id "$id" '[.data[] | (.interfaces // [])[]? | select(.purpose == "vlan" and .ipam_address != null) | [(.ipam_address | split("/")[0]), (.label // ""), $id]] | unique | .[] | @tsv' <<<"$cfgs"
+    fi
+  done < <(jq -r --arg region "$REGION" '.[] | select(.region == $region) | [(.id|tostring), (.interface_generation // "legacy_config")] | @tsv' <<<"$list")
+  return 0
+}
+
+# ------------------------------------------------------------
+# Report VLAN IPs attached to more than one Linode on the same VLAN label
+# (input: scan_linode_vlan_ips output). Read-only: logs an ERROR per
+# duplicate plus a summary line; changes nothing. The usual cause is two clusters
+# sharing a VLAN with overlapping SUBNET ranges onboarding nodes at the same
+# time: each cluster's etcd only knows its own allocations, and the Linode
+# scan cannot see the other cluster's IP until its interface is attached
+# (1-3 min after allocation). Found live: two LKE Standard clusters deployed
+# together on one VLAN got the same three IPs. Fix: give every cluster on a
+# shared VLAN a disjoint SUBNET (VLAN_CIDR keeps the full prefix) -
+# docs/TROUBLESHOOTING.md #33.
+# ------------------------------------------------------------
+report_duplicate_vlan_ips() {
+  local scan="$1" line n=0
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    log ERROR "Duplicate VLAN IP: $line. Two nodes answer for the same address, so traffic to it is unreliable. Clusters sharing a VLAN need disjoint SUBNET ranges - see docs/TROUBLESHOOTING.md #33."
+    n=$((n + 1))
+  done < <(printf '%s\n' "$scan" | LC_ALL=C awk -F'\t' 'NF>=3 && $1!="" {k=$2"\t"$1; if (!seen[k SUBSEP $3]++) {c[k]++; ids[k]=ids[k] (ids[k]?",":"") $3}} END {for (k in c) if (c[k]>1) {split(k,a,"\t"); printf "%s on VLAN %s (linodes %s)\n", a[2], a[1], ids[k]}}' | sort)
+  if (( n > 0 )); then
+    log ERROR "$n duplicate VLAN IP(s) found in ${REGION:-this region}."
+  fi
+  return 0
 }
 
 # ------------------------------------------------------------
@@ -187,20 +298,15 @@ log INFO "etcd tracks ${#ALL_ETCD_USED_IPS[@]} IP(s) as used in total; ${#ETCD_U
 # ------------------------------------------------------------
 log INFO "Scanning Linode account (region=$REGION) for real VLAN attachments - this can take a while on larger accounts..."
 LINODE_REAL_IPS=()
+if ! SCAN_OUT="$(scan_linode_vlan_ips)"; then
+  log ERROR "Linode VLAN-attachment scan failed or was incomplete. Exiting WITHOUT recording candidates or releasing anything (a partial scan would make in-use IPs look orphaned)."
+  exit 1
+fi
 while IFS= read -r ip; do
   [[ -n "$ip" ]] && LINODE_REAL_IPS+=("$ip")
-done < <(
-  linode-cli linodes list --json 2>/dev/null \
-    | jq -r --arg region "$REGION" '.[] | select(.region==$region) | .id' \
-    | while read -r id; do
-        linode-cli linodes configs-list "$id" --json 2>/dev/null | jq -r '.[].id' | while read -r cid; do
-          linode-cli linodes config-view "$id" "$cid" --json 2>/dev/null \
-            | jq -r '.[0].interfaces[]? | select(.purpose=="vlan") | .ipam_address' \
-            | cut -d'/' -f1
-        done
-      done | sort -u
-)
+done < <(printf '%s\n' "$SCAN_OUT" | cut -f1 | sort -u)
 log INFO "Linode reports ${#LINODE_REAL_IPS[@]} real VLAN attachment(s) in $REGION."
+report_duplicate_vlan_ips "$SCAN_OUT"
 
 # ------------------------------------------------------------
 # 3) IPs tied to an in-flight (pending/processing) job right now - never
@@ -209,6 +315,11 @@ log INFO "Linode reports ${#LINODE_REAL_IPS[@]} real VLAN attachment(s) in $REGI
 JOBS_JSON=$(curl -s -X POST "$EP/v3/kv/range" \
   -H "Content-Type: application/json" \
   -d "{\"key\":\"$(b64 "$JOB_PREFIX")\",\"range_end\":\"$(b64 "/vlan-config0")\"}")
+
+if ! echo "$JOBS_JSON" | jq -e 'has("header")' >/dev/null 2>&1; then
+  log ERROR "Could not read in-flight /vlan-config jobs from etcd. Exiting without making any changes."
+  exit 1
+fi
 
 IN_FLIGHT_IPS=()
 while IFS= read -r v64; do
@@ -219,7 +330,7 @@ while IFS= read -r v64; do
   [[ "$status" != "pending" && "$status" != "processing" ]] && continue
   while IFS= read -r ip; do
     [[ -n "$ip" ]] && IN_FLIGHT_IPS+=("$ip")
-  done < <(echo "$decoded" | jq -r '.interfaces[]? | select(.purpose=="vlan") | .ipam_address' 2>/dev/null | cut -d'/' -f1)
+  done < <(echo "$decoded" | jq -r '((.interfaces // [])[]? | select(.purpose=="vlan") | .ipam_address), ((.add_interfaces // [])[]? | .vlan.ipam_address? // empty) | select(. != null)' 2>/dev/null | cut -d'/' -f1)
 done < <(echo "$JOBS_JSON" | jq -r '.kvs[]?.value // empty' 2>/dev/null)
 
 log INFO "${#IN_FLIGHT_IPS[@]} IP(s) tied to an in-flight job - excluded from consideration this run."
@@ -244,6 +355,17 @@ if (( ${#ETCD_USED_IPS[@]} > 0 )); then
   done
 fi
 log INFO "${#CANDIDATES[@]} orphan candidate(s) this run (before age-confirmation check)."
+
+# Sanity guard: etcd tracks reconcilable IPs but Linode reports NO VLAN
+# attachment at all in the region. Far more likely a scan/visibility
+# problem (wrong token scope, new interface model, API change) than every
+# node vanishing at once - and the cost asymmetry is total: leaving IPs
+# allocated is harmless, releasing in-use ones is an outage. Do nothing.
+if (( ${#LINODE_REAL_IPS[@]} == 0 && ${#CANDIDATES[@]} > 0 )); then
+  log WARN "Linode reports zero VLAN attachments in $REGION while etcd tracks ${#ETCD_USED_IPS[@]} reconcilable IP(s). Refusing to treat any of them as orphaned this run - investigate (see docs/TROUBLESHOOTING.md)."
+  log INFO "Reconciliation pass complete (no action)."
+  exit 0
+fi
 
 # ------------------------------------------------------------
 # 5) Age-gate: an IP must have been seen as a candidate on a previous run,

@@ -17,6 +17,8 @@
 # 1. LKE_CLUSTER_TYPE    - "standard"/"enterprise": selects interface build order & fallback naming.
 # 2. ENABLE_VLAN         - "true"/"false": master switch for the VLAN attach feature itself.
 # 3. SUBNET              - Primary subnet for VLAN IP allocation (Linode side).
+#                          Clusters sharing one VLAN must each use a disjoint SUBNET (with
+#                          VLAN_CIDR set to the full VLAN range) - see docs/TROUBLESHOOTING.md #33.
 # 4. VLAN_LABEL          - Label identifier for the VLAN in Linode.
 # 5. REGION              - Linode region (e.g., in-maa).
 # 6. LKE_CLUSTER_ID      - LKE cluster ID (used for firewall label/attachment).
@@ -84,6 +86,9 @@
 #                          covers the whole VLAN rather than just the narrower pool. SUBNET
 #                          must nest inside VLAN_CIDR - vlan-ip-controller rejects allocation
 #                          requests otherwise.
+# 33. VLAN_GATEWAY_IP    - Optional. The VLAN address of your gateway (NAT/VPN instance), if it
+#                          is NOT the first usable host of SUBNET. It is reserved so it is never
+#                          handed to a node. Unset = the first usable host is reserved (default).
 #
 # Logging (applies to all six components - vlan-manager, vlan-ip-controller,
 # vlan-ip-initializer, vlan-config-controller, vlan-ip-reconciler; etcd has
@@ -332,6 +337,11 @@ data:
   # behavior (SUBNET's own prefix is used as-is). SUBNET must nest inside this CIDR.
   # VLAN_CIDR: "10.95.0.0/16"
 
+  # Optional. The VLAN address of your gateway (NAT/VPN instance) when it is NOT the
+  # first usable host of SUBNET. Reserved by vlan-ip-controller, the initializer and
+  # the reconciler so no node is ever given it. Unset = first usable host reserved.
+  # VLAN_GATEWAY_IP: "10.95.255.254"
+
   # Linode Region Name
   REGION: "gb-lon"
 
@@ -407,7 +417,7 @@ data:
   # creating infrastructure has real billing impact unlike everything else
   # this script automates (which only ever modifies existing resources).
   #
-  # Set AUTO_CREATE_INFRA_POOL to "true" to have 00-Orchestration-Script.sh
+  # Set AUTO_CREATE_INFRA_POOL to "true" to have 00-Orchestration-script.sh
   # create infra-pool for you instead (requires INFRA_POOL_PLAN below), with
   # its label/taint set correctly and CoreDNS auto-pinned afterward. Idempotent
   # and safe to leave "true" permanently - it only ever creates the pool once
@@ -436,7 +446,7 @@ data:
   # If AUTO_CREATE_INFRA_POOL is "false" (the default) and you created
   # infra-pool yourself, put its numeric pool id here - find it with
   # `linode-cli lke pools-list <cluster-id> --json | jq '.[] | {id, type, count}'`
-  # right after creating it. 00-Orchestration-Script.sh then applies the
+  # right after creating it. 00-Orchestration-script.sh then applies the
   # infra-pool=true label and taint to this exact pool automatically, every
   # run, so you never have to hand-type --labels/--taints.* syntax yourself
   # (a genuinely easy place to make a silent, destructive mistake - see

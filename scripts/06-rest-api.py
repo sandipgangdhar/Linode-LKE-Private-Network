@@ -175,6 +175,23 @@ def _sleep_with_backoff(base_backoff, attempt, jitter=True):
 # This is used for Linode API calls so transient failures don't cause allocation failures.
 # --------------------------------------------------------------------------------------
 
+class LinodeScanIncomplete(Exception):
+    """Raised when the Linode VLAN-IP scan could not be completed.
+
+    A partial scan is NOT safe to allocate from: any VLAN IP held by an
+    instance we failed to read would look free, and /allocate could hand it
+    to a second node (etcd's compare-and-swap only guards IPs etcd already
+    knows about). Callers must fail the request (HTTP 503 - retried by
+    03-script-ip-allocate.sh) rather than proceed on partial data.
+    """
+
+
+# Returned by api_request_with_retry() for an HTTP 404 - distinct from None
+# (= retries exhausted / unusable response) so a caller can tell "this
+# instance was deleted mid-scan, skip it" apart from "we don't know".
+NOT_FOUND = {"_status": 404}
+
+
 def api_request_with_retry(url, headers, retries=3, backoff=2, jitter=True):
     for attempt in range(1, retries + 1):
         try:
@@ -186,6 +203,9 @@ def api_request_with_retry(url, headers, retries=3, backoff=2, jitter=True):
                 except ValueError:
                     log("ERROR", f"Invalid JSON response on attempt {attempt}: {response.text}")
                     return None
+
+            if response.status_code == 404:
+                return NOT_FOUND
 
             if response.status_code == 429:
                 wait_time = int(response.headers.get("Retry-After", 5))
@@ -310,14 +330,21 @@ def fetch_assigned_ips():
     REGION = os.getenv("REGION")
     if not REGION:
         log("ERROR", "REGION environment variable not set")
-        return []
+        raise LinodeScanIncomplete("REGION environment variable not set")
 
     if not LINODE_TOKEN:
         log("ERROR", "Missing Linode Token")
-        return []
+        raise LinodeScanIncomplete("Missing Linode token")
 
     headers = {"Authorization": f"Bearer {LINODE_TOKEN}"}
     log("DEBUG", f"Fetching Linode instances in region: {REGION}")
+
+    def _must(resp, what):
+        # None = retries exhausted / unusable body. Never treat that as
+        # "no VLAN IPs here" - see LinodeScanIncomplete.
+        if resp is None:
+            raise LinodeScanIncomplete(f"Linode API call failed: {what}")
+        return resp
 
     vlan_ips = []
     page = 1
@@ -325,10 +352,12 @@ def fetch_assigned_ips():
 
     while page <= total_pages:
         url = f"https://api.linode.com/v4/linode/instances?page={page}&page_size=100"
-        response = api_request_with_retry(url, headers={**headers, "X-Filter": f'{{"region": "{REGION}"}}'})
-        if not response or "data" not in response:
-            log("ERROR", f"Failed to fetch instances on page {page}")
-            break
+        response = _must(
+            api_request_with_retry(url, headers={**headers, "X-Filter": f'{{"region": "{REGION}"}}'}),
+            f"list instances page {page}",
+        )
+        if response is NOT_FOUND or "data" not in response:
+            raise LinodeScanIncomplete(f"Unexpected response listing instances page {page}")
 
         if page == 1:
             total_pages = response.get("pages", 1)
@@ -341,9 +370,28 @@ def fetch_assigned_ips():
             if not linode_id:
                 continue
 
+            # Linode Interfaces (interface_generation == "linode", e.g. LKE
+            # Enterprise worker nodes on k8s v1.35+): VLAN interfaces live
+            # under /instances/{id}/interfaces, NOT in any config profile
+            # (configs report "interfaces": null). Reading only configs here
+            # would miss every such node's VLAN IP and let /allocate hand it
+            # out again.
+            if linode.get("interface_generation") == "linode":
+                ifaces_url = f"https://api.linode.com/v4/linode/instances/{linode_id}/interfaces"
+                ifaces = _must(api_request_with_retry(ifaces_url, headers=headers), f"interfaces of {linode_id}")
+                if ifaces is NOT_FOUND:
+                    continue  # deleted mid-scan - holds nothing
+                for iface in (ifaces.get("interfaces") or ifaces.get("data") or []):
+                    ipam = (iface.get("vlan") or {}).get("ipam_address")
+                    ip = normalize_ip(ipam) if ipam else ""
+                    if ip:
+                        vlan_ips.append(ip)
+                        log("DEBUG", f"Found VLAN IP from Linode interface: {ip} (linode {linode_id})")
+                continue
+
             config_list_url = f"https://api.linode.com/v4/linode/instances/{linode_id}/configs"
-            configs = api_request_with_retry(config_list_url, headers=headers)
-            if not configs:
+            configs = _must(api_request_with_retry(config_list_url, headers=headers), f"configs of {linode_id}")
+            if configs is NOT_FOUND:
                 continue
 
             for c in (configs.get("data") or []):
@@ -352,8 +400,8 @@ def fetch_assigned_ips():
                     continue
 
                 config_view_url = f"https://api.linode.com/v4/linode/instances/{linode_id}/configs/{cid}"
-                config_view = api_request_with_retry(config_view_url, headers=headers)
-                if not config_view:
+                config_view = _must(api_request_with_retry(config_view_url, headers=headers), f"config {cid} of {linode_id}")
+                if config_view is NOT_FOUND:
                     continue
 
                 # NOTE: some Linode configs (e.g. legacy/non-interfaces-array configs)
@@ -370,6 +418,8 @@ def fetch_assigned_ips():
 
         page += 1
 
+    # Only a COMPLETE scan is ever cached (every failure path above raises
+    # before reaching here).
     VLAN_IP_CACHE["ips"] = vlan_ips
     VLAN_IP_CACHE["timestamp"] = datetime.now()
     log("INFO", f"Total VLAN IPs fetched: {len(vlan_ips)}")
@@ -653,7 +703,14 @@ def allocate_ip():
                 etcd_used_bare.add(bare)
 
         # ---- Add Linode assigned VLAN IPs (bare) ----
-        linode_assigned_bare = set(fetch_assigned_ips() or [])
+        try:
+            linode_assigned_bare = set(fetch_assigned_ips() or [])
+        except LinodeScanIncomplete as e:
+            # Fail closed: allocating from a partial view could duplicate an
+            # IP already attached to an instance we couldn't read. 503 is
+            # retried by 03-script-ip-allocate.sh.
+            log("ERROR", f"Refusing to allocate - Linode VLAN-IP scan incomplete: {e}")
+            return jsonify({"error": f"Linode VLAN-IP scan incomplete, retry later: {e}"}), 503
         used_bare = etcd_used_bare.union(linode_assigned_bare)
 
         # ---- Sync Linode IPs into etcd using canonical bare key (atomic-ish) ----

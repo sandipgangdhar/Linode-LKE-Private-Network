@@ -148,7 +148,9 @@ retry_curl() {
 
         START_TIME=$(date +%s)  # Start timer
 
-        if [[ "$URL" == *"/linode/instances/"*"/configs" ]]; then
+        # Per-instance URLs (/linode/instances/<id>/configs or /interfaces)
+        # take no region filter; only the instance LIST does.
+        if [[ "$URL" == *"/linode/instances/"* ]]; then
             HTTP_CODE=$(curl -s -w "%{http_code}" -H "Authorization: Bearer $LINODE_TOKEN" \
                         "$URL" -o "$OUTPUT")
         else
@@ -214,7 +216,9 @@ while [ "$CURRENT_PAGE" -le "$TOTAL_PAGES" ]; do
     fi
 
     # Fetch Linode IDs and append to file
-    cat "$TEMP_RESPONSE" | jq -r '.data[] | .id' >> linodes.txt
+    # "<id> <interface_generation>" per line - Linode Interfaces instances
+    # (LKE Enterprise k8s v1.35+) keep VLANs under /interfaces, not configs.
+    cat "$TEMP_RESPONSE" | jq -r '.data[]? | "\(.id) \(.interface_generation // "legacy_config")"' >> linodes.txt
     
     # Get pagination info
     TOTAL_PAGES=$(cat "$TEMP_RESPONSE" | jq -r '.pages')
@@ -256,16 +260,21 @@ log INFO "Found $TOTAL_LINODES Linode IDs. Adjusting parallel jobs to $MAX_JOBS 
 # --- Step 3: Function to fetch VLAN IPs for a single Linode ---
 fetch_vlan_ips() {
     local LID=$1
+    local GEN=${2:-legacy_config}
     local TEMP_FILE=$(mktemp)
     local TEMP_RESPONSE=$(mktemp)
-    log DEBUG "Checking Linode ID: $LID"
+    log DEBUG "Checking Linode ID: $LID (interface generation: $GEN)"
 
     # Fetch configurations for the Linode with retry logic and X-Filter for interfaces.
     # Guarded with `if !` for the same set -e reason noted in Step 1 above -
     # this now actually matters, since fetch_vlan_ips runs as its own
     # subshell under GNU parallel and a bare-command failure here would kill
     # that one subshell before this function's own error handling ever ran.
-    URL="https://api.linode.com/v4/linode/instances/$LID/configs"
+    if [ "$GEN" = "linode" ]; then
+        URL="https://api.linode.com/v4/linode/instances/$LID/interfaces"
+    else
+        URL="https://api.linode.com/v4/linode/instances/$LID/configs"
+    fi
     if ! retry_curl "$URL" "$TEMP_RESPONSE"; then
         log ERROR "Failed to fetch configs for Linode ID $LID after $MAX_RETRIES retries - skipping this instance (it will not contribute to the VLAN IP inventory this run)."
         rm -f "$TEMP_FILE" "$TEMP_RESPONSE"
@@ -273,7 +282,12 @@ fetch_vlan_ips() {
     fi
 
     # Extract VLAN IPs directly (No additional curl calls)
-    VLAN_IPS=$(cat "$TEMP_RESPONSE" | jq -r ".data[].interfaces[] | select(.purpose == \"vlan\") | .ipam_address")
+    if [ "$GEN" = "linode" ]; then
+        VLAN_IPS=$(jq -r '((.interfaces // .data // [])[]? | .vlan? // empty | .ipam_address // empty)' "$TEMP_RESPONSE")
+    else
+        # `[]?` - configs of some instances report "interfaces": null.
+        VLAN_IPS=$(jq -r '.data[]? | (.interfaces // [])[]? | select(.purpose == "vlan") | .ipam_address // empty' "$TEMP_RESPONSE")
+    fi
 
     # Write to the temp file
     if [ -n "$VLAN_IPS" ]; then
@@ -305,16 +319,21 @@ if [ -z "$i1" ] || [ -z "$i2" ] || [ -z "$i3" ]; then
 fi
 
 # Network IP (x.x.x.0)
-NETWORK_IP="${i1}.${i2}.${i3}.0/$NETWORK_PREFIX"
-
-# First usable IP (x.x.x.1)
-FIRST_IP="${i1}.${i2}.${i3}.1/$NETWORK_PREFIX"
-
-# Broadcast IP (x.x.x.255)
-BROADCAST_IP="${i1}.${i2}.${i3}.255/$NETWORK_PREFIX"
-
-# Reserved IPs Array
-RESERVED_IPS=("$NETWORK_IP" "$FIRST_IP" "$BROADCAST_IP")
+# Network / gateway / broadcast, computed for the real prefix length (this
+# used to hard-code .0/.1/.255, correct only for a /24). The gateway is
+# VLAN_GATEWAY_IP when set, else the first usable host - same rule as
+# reserved_set() in 06-rest-api.py.
+mapfile -t RESERVED_IPS < <(python3 -c '
+import ipaddress, sys
+net = ipaddress.ip_network(sys.argv[1], strict=False)
+gw = sys.argv[2].split("/")[0] if sys.argv[2] else str(next(net.hosts(), net.network_address))
+for a in (str(net.network_address), gw, str(net.broadcast_address)):
+    print("%s/%d" % (a, net.prefixlen))
+' "$SUBNET" "${VLAN_GATEWAY_IP:-}")
+if [ "${#RESERVED_IPS[@]}" -ne 3 ]; then
+    log ERROR "Could not compute reserved addresses for SUBNET=$SUBNET."
+    exit 1
+fi
 
 log INFO "Reserved IPs for subnet $SUBNET: ${RESERVED_IPS[*]}"
 
@@ -329,11 +348,11 @@ done
 
 # --- Export function and variables for parallel ---
 export -f fetch_vlan_ips retry_curl
-export LINODE_TOKEN OUTPUT_FILE MAX_RETRIES
+export LINODE_TOKEN OUTPUT_FILE MAX_RETRIES BACKOFF_BASE REGION
 
 # --- Step 4: Parallel Processing of Linode IDs ---
 echo -e "${BLUE}Fetching VLAN IPs from configurations in parallel...${NC}"
-cat linodes.txt | parallel -j "$MAX_JOBS" fetch_vlan_ips {}
+cat linodes.txt | parallel -j "$MAX_JOBS" --colsep ' ' fetch_vlan_ips {1} {2}
 
 # --- Cleanup ---
 rm -f linodes.txt

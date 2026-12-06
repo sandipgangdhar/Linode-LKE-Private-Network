@@ -503,16 +503,19 @@ apply_vlan_config_controller() {
       log "Node count <$NODE_COUNT> is less than 3 setting the etcd endpoint accordingly..."
       export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379"
       envsubst '${ETCD_ENDPOINTS}' < 10-vlan-config-controller.yaml | kubectl apply -f -
+      APPLY_RC=$?
       unset ETCD_ENDPOINTS
   else
       log "Node count is $NODE_COUNT setting the etcd endpoint accordingly..."
       export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379"
       envsubst '${ETCD_ENDPOINTS}' < 10-vlan-config-controller.yaml | kubectl apply -f -
+      APPLY_RC=$?
       unset ETCD_ENDPOINTS
   fi
 
-
-  if [[ $? -ne 0 ]]; then
+  # NOTE: this used to test `$?` here, i.e. the status of `fi`/`unset`
+  # (always 0) - a failed apply was never detected.
+  if [[ $APPLY_RC -ne 0 ]]; then
     echo "Failed to deploy VLAN Config Controller"
     exit 1
   fi
@@ -643,17 +646,29 @@ Apply_Initializer_Job() {
         log "Node count <$NODE_COUNT> is less than 3 setting the etcd endpoint accordingly..."
         export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379"
         envsubst '${ETCD_ENDPOINTS}' < 05-vlan-ip-initializer-job.yaml | kubectl apply -f -
+        APPLY_RC=$?
         unset ETCD_ENDPOINTS
     else
         log "Node count is $NODE_COUNT setting the etcd endpoint accordingly..."
         export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379"
         envsubst '${ETCD_ENDPOINTS}' < 05-vlan-ip-initializer-job.yaml | kubectl apply -f -
+        APPLY_RC=$?
         unset ETCD_ENDPOINTS
     fi
+    return "$APPLY_RC"
 }
 
 # === setting the etcd endpoint in vlan ip controller deployment based on node count ===
 Apply_etcd_endpoint_vlan_ip_controller_deployment() {
+    # Same guard as deploy_etcd_cluster()/apply_vlan_config_controller():
+    # post-migration-consolidate.sh moves vlan-ip-controller onto
+    # vlan-ready app-pool nodes; re-applying the infra-pool manifest here
+    # would silently move it back onto a pool that may no longer exist.
+    APPLY_RC=0
+    if infra_pool_migration_already_done; then
+        log "This cluster has already been through post-migration-consolidate.sh - skipping vlan-ip-controller re-apply so this run doesn't move it back."
+        return 0
+    fi
     NODE_COUNT=$(get_worker_node_count)
     log "Detected $NODE_COUNT worker node(s) in the cluster."
 
@@ -661,13 +676,16 @@ Apply_etcd_endpoint_vlan_ip_controller_deployment() {
         log "Node count <$NODE_COUNT> is less than 3 setting the etcd endpoint accordingly..."
         export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379"
         envsubst '${ETCD_ENDPOINTS}' < 06-vlan-ip-controller-deployment.yaml | kubectl apply -f -
+        APPLY_RC=$?
         unset ETCD_ENDPOINTS
     else
         log "Node count is $NODE_COUNT setting the etcd endpoint accordingly..."
         export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379"
         envsubst '${ETCD_ENDPOINTS}' < 06-vlan-ip-controller-deployment.yaml | kubectl apply -f -
+        APPLY_RC=$?
         unset ETCD_ENDPOINTS
     fi
+    return "$APPLY_RC"
 }
 
 # === setting the etcd endpoint in vlan-manager daemonset based on node count ===
@@ -679,13 +697,16 @@ Create_vlan_manager_daemonset() {
         log "Node count <$NODE_COUNT> is less than 3 setting the etcd endpoint accordingly..."
         export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379"
         envsubst '${ETCD_ENDPOINTS}' < 07-vlan-manager-daemonset.yaml | kubectl apply -f -
+        APPLY_RC=$?
         unset ETCD_ENDPOINTS
     else
         log "Node count is $NODE_COUNT setting the etcd endpoint accordingly..."
         export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379"
         envsubst '${ETCD_ENDPOINTS}' < 07-vlan-manager-daemonset.yaml | kubectl apply -f -
+        APPLY_RC=$?
         unset ETCD_ENDPOINTS
     fi
+    return "$APPLY_RC"
 }
 
 #############################################
@@ -1440,7 +1461,7 @@ if [[ "${ENABLE_VLAN}" == "false" ]]; then
 
   # Step 9 – DaemonSet 
   echo "Deploying VLAN Manager DaemonSet..."
-  Create_vlan_manager_daemonset
+  Create_vlan_manager_daemonset || { log "Failed to apply the vlan-manager DaemonSet."; exit 1; }
   
   # Wait for DaemonSet rollout
   echo "Waiting for VLAN Manager DaemonSet to be ready..."
@@ -1483,7 +1504,7 @@ log "ENABLE_VLAN=true → Running Full VLAN Mode"
 
 # === Step 5: Apply Initializer Job ===
 echo "Launching VLAN IP Initializer Job..."
-Apply_Initializer_Job
+Apply_Initializer_Job || { log "Failed to apply the VLAN IP Initializer Job."; exit 1; }
 
 # Wait for Job to appear in Kubernetes
 echo "Waiting for Initializer Job to be registered in Kubernetes..."
@@ -1498,15 +1519,25 @@ done
 
 # Wait for Job to complete
 echo "Waiting for Initializer Job to complete..."
-kubectl wait --for=condition=complete --timeout=600s job/vlan-ip-initializer -n kube-system
+if ! kubectl wait --for=condition=complete --timeout=600s job/vlan-ip-initializer -n kube-system; then
+    # Previously ignored. The Job seeds etcd with every VLAN IP already in
+    # use in the region; carrying on without it means relying solely on
+    # vlan-ip-controller's own live scan. Stop and surface it instead.
+    log "VLAN IP Initializer Job did not complete. Its logs:"
+    kubectl logs -n kube-system job/vlan-ip-initializer --tail=50 || true
+    exit 1
+fi
 
 # === Step 6: Deploy Leader Manager Deployment ===
 echo "Deploying VLAN Leader Manager..."
-Apply_etcd_endpoint_vlan_ip_controller_deployment
+Apply_etcd_endpoint_vlan_ip_controller_deployment || { log "Failed to apply the vlan-ip-controller Deployment."; exit 1; }
 
 # Wait for deployment to be ready
 echo "Waiting for VLAN Leader Manager to be ready..."
-kubectl rollout status deployment/vlan-ip-controller -n kube-system
+if ! kubectl rollout status deployment/vlan-ip-controller -n kube-system --timeout=300s; then
+    log "vlan-ip-controller rollout did not complete."
+    exit 1
+fi
 
 # === Check if port 8080 is open and healthy ===
 echo "Checking if port 8080 is available on vlan-ip-controller..."
@@ -1527,10 +1558,12 @@ echo "Checking if port 8080 is available on vlan-ip-controller..."
 # unhealthy. See is_fresh_deploy()/cleanup_on_unexpected_failure() near
 # the top of this file for the fix to the blast-radius half of this; this
 # fix is to the false-failure trigger itself.
+VLAN_IP_CONTROLLER_HEALTHY=false
 for i in {1..10}; do
     LEADER_POD=$(kubectl get pods -n kube-system -l app=vlan-ip-controller --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')
     if [[ -n "$LEADER_POD" ]] && kubectl exec -n kube-system "$LEADER_POD" -- curl -s http://localhost:8080/health &> /dev/null; then
         echo "VLAN Leader Manager is healthy and responding."
+        VLAN_IP_CONTROLLER_HEALTHY=true
         break
     else
         echo "Waiting for VLAN Leader Manager to become healthy... ($i/10)"
@@ -1538,7 +1571,8 @@ for i in {1..10}; do
     fi
 done
 
-if [ $i -eq 10 ]; then
+# (Was `if [ $i -eq 10 ]`, which also fired when attempt 10 succeeded.)
+if [[ "$VLAN_IP_CONTROLLER_HEALTHY" != "true" ]]; then
     echo "VLAN Leader Manager failed to become healthy. Capturing logs..."
     kubectl logs -n kube-system $LEADER_POD > vlan-ip-controller-logs.txt
     echo "Logs saved to vlan-ip-controller-logs.txt"
@@ -1561,7 +1595,7 @@ apply_vlan_config_controller
 
 # === Step 9: Deploy VLAN Manager DaemonSet ===
 echo "Deploying VLAN Manager DaemonSet..."
-Create_vlan_manager_daemonset
+Create_vlan_manager_daemonset || { log "Failed to apply the vlan-manager DaemonSet."; exit 1; }
 
 # Wait for DaemonSet rollout
 echo "Waiting for VLAN Manager DaemonSet to be ready..."

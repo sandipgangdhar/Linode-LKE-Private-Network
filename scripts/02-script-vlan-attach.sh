@@ -57,40 +57,141 @@ function wait_for_dns() {
     log INFO "DNS resolution successful."
 }
 
-# Returns 0 if VLAN interface exists in Linode config, else 1
-is_vlan_attached() {
-  wait_for_dns
+# ============================================================
+# Interface generations: legacy configuration-profile interfaces vs.
+# Linode Interfaces.
+#
+# Linode has two interface models, reported per instance as
+# `interface_generation`:
+#   - "legacy_config": interfaces live inside a configuration profile
+#     (config-view .interfaces[], each with a `purpose`). Changed with
+#     `config-update` (full list replace), applied on the next boot. Every
+#     LKE Standard node, and LKE Enterprise nodes before k8s v1.35.
+#   - "linode": Linode Interfaces - first-class objects under
+#     /linode/instances/{id}/interfaces (one of `public`/`vpc`/`vlan` set
+#     per object); the config profile's `interfaces` is null. Each
+#     interface is added/deleted individually and ONLY while the instance
+#     is powered off. LKE Enterprise nodes on k8s v1.35+ (confirmed live on
+#     this account's own clusters).
+#
+# Everything below that needs "what interfaces does this node have" goes
+# through get_current_interfaces_normalized(), which returns ONE shape for
+# both generations - legacy objects as-is, Linode Interfaces mapped onto
+# the same {purpose, label, ipam_address, subnet_id} fields - so the rest of
+# the script never has to branch on generation just to read state.
+#
+# CRITICAL: an API failure here must never be read as "no VLAN attached".
+# The old is_vlan_attached() swallowed linode-cli errors into a count of 0,
+# so one transient API blip on an already-attached node sent it down the
+# allocate-a-new-IP + shutdown path (a needless reboot plus a leaked IP).
+# Reads now retry and, if they still fail, return non-zero - callers treat
+# that as "unknown" and bail out (container restart) instead.
+# ============================================================
 
-  local VLAN_COUNT
-  VLAN_COUNT=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json 2>/dev/null \
-    | jq -r '[.[0].interfaces[]? | select(.purpose=="vlan")] | length' 2>/dev/null)
+# jq filter: normalize a Linode-Interfaces list (raw API {"interfaces":[...]}
+# or linode-cli --json's [{"interfaces":{...}}, ...] wrapper shape - both
+# seen) into the legacy-style shape used throughout this script. Keep this
+# definition byte-identical in 02/07/11 - tests/static checks that.
+LINODE_IFACES_JQ_NORMALIZE='def norm_linode_ifaces:
+  (if type == "array" then
+     [ .[] | if (type == "object" and has("interfaces")) then (.interfaces | if type == "array" then .[] else . end) else . end ]
+   elif (type == "object" and has("interfaces")) then (.interfaces // [])
+   else [] end)
+  | map(select(type == "object"))
+  | map(
+      if .vlan != null then {purpose: "vlan", id: .id, label: .vlan.vlan_label, ipam_address: .vlan.ipam_address}
+      elif .vpc != null then {purpose: "vpc", id: .id, subnet_id: .vpc.subnet_id}
+      elif .public != null then {purpose: "public", id: .id}
+      else empty end);'
 
-  # Ensure numeric fallback
-  VLAN_COUNT=${VLAN_COUNT:-0}
-
-  if [[ "$VLAN_COUNT" =~ ^[0-9]+$ ]] && [[ "$VLAN_COUNT" -gt 0 ]]; then
-      return 0
-  else
-      return 1
-  fi
+# Direct Linode API call (curl). Used for everything Linode-Interfaces
+# related instead of linode-cli, whose --json output is filtered through
+# its bundled API model: fields it doesn't know about (or chooses to hide,
+# e.g. vpc.subnet_id - confirmed live) are silently dropped, and the CLI
+# version inside the image is not pinned. A silently-missing
+# interface_generation or vlan.ipam_address would be read as "legacy" /
+# "no VLAN" - exactly the misreads that lead to duplicate IPs.
+# Usage: linode_api METHOD /path [json-body]. Prints the response body;
+# returns 0 only for an HTTP 2xx.
+LINODE_API_BASE="${LINODE_API_BASE:-https://api.linode.com/v4}"
+linode_api() {
+  local method="$1" path="$2" body="${3:-}" out code
+  local -a args=(-sS --max-time 30 -X "$method"
+    -H "Authorization: Bearer ${LINODE_API_KEY}"
+    -H "Content-Type: application/json"
+    -w $'\n%{http_code}')
+  [[ -n "$body" ]] && args+=(-d "$body")
+  out="$(curl "${args[@]}" "${LINODE_API_BASE}${path}" 2>/dev/null)" || return 1
+  code="${out##*$'\n'}"
+  printf '%s' "${out%$'\n'*}"
+  [[ "$code" =~ ^2[0-9][0-9]$ ]]
 }
 
-# Returns 0 if any VPC interface exists in Linode config, else 1
-is_vpc_attached() {
-  wait_for_dns
+API_READ_RETRIES="${API_READ_RETRIES:-5}"
+API_READ_RETRY_SLEEP="${API_READ_RETRY_SLEEP:-3}"
 
-  local VPC_COUNT
-  VPC_COUNT=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json \
-    | jq '[.[0].interfaces[]? | select(.purpose=="vpc")] | length')
-
-  # Ensure numeric fallback
-  VPC_COUNT=${VPC_COUNT:-0}
-
-  if [[ "$VPC_COUNT" =~ ^[0-9]+$ ]] && [[ "$VPC_COUNT" -gt 0 ]]; then
+# Prints "linode" or "legacy_config" for $LINODE_ID. Returns 1 (prints
+# nothing) if it can't be determined after retries - never guesses, because
+# guessing legacy on a Linode-Interfaces node would send the controller a
+# config-update the API rejects, with the node already powered off.
+detect_interface_generation() {
+  local attempt raw gen
+  for ((attempt = 1; attempt <= API_READ_RETRIES; attempt++)); do
+    wait_for_dns
+    # A missing/null field means an API that predates Linode Interfaces,
+    # i.e. legacy. But only a successful, well-formed instance read counts.
+    if raw="$(linode_api GET "/linode/instances/${LINODE_ID}")" \
+       && gen="$(jq -er 'if (type == "object" and has("id")) then (.interface_generation // "legacy_config") else error("bad") end' <<<"$raw" 2>/dev/null)"; then
+      if [[ "$gen" == "linode" ]]; then echo "linode"; else echo "legacy_config"; fi
       return 0
-  else
-      return 1
-  fi
+    fi
+    log WARN "Could not read interface_generation for Linode $LINODE_ID (attempt $attempt/$API_READ_RETRIES) - retrying..."
+    sleep "$API_READ_RETRY_SLEEP"
+  done
+  log ERROR "Unable to determine interface_generation for Linode $LINODE_ID after $API_READ_RETRIES attempts."
+  return 1
+}
+
+# Prints the node's current interfaces as a JSON array in the normalized
+# shape described above. Returns 1 on a persistent API failure.
+get_current_interfaces_normalized() {
+  local attempt raw out
+  for ((attempt = 1; attempt <= API_READ_RETRIES; attempt++)); do
+    wait_for_dns
+    if [[ "${INTERFACE_GENERATION:-legacy_config}" == "linode" ]]; then
+      if raw="$(linode_api GET "/linode/instances/${LINODE_ID}/interfaces")" \
+         && out="$(jq -ce "${LINODE_IFACES_JQ_NORMALIZE} norm_linode_ifaces" <<<"$raw" 2>/dev/null)"; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+    else
+      if raw="$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json 2>/dev/null)" \
+         && out="$(jq -ce '.[0] | (.interfaces // []) | if type == "array" then . else error("bad") end' <<<"$raw" 2>/dev/null)"; then
+        printf '%s\n' "$out"
+        return 0
+      fi
+    fi
+    log WARN "Could not read current interfaces for Linode $LINODE_ID (generation=${INTERFACE_GENERATION:-legacy_config}, attempt $attempt/$API_READ_RETRIES) - retrying..."
+    sleep "$API_READ_RETRY_SLEEP"
+  done
+  log ERROR "Unable to read current interfaces for Linode $LINODE_ID after $API_READ_RETRIES attempts."
+  return 1
+}
+
+# Returns 0 if a VLAN interface exists, 1 if definitely not, 2 if unknown
+# (API failure). NOTE: callers must handle 2 explicitly - see the CRITICAL
+# note above.
+is_vlan_attached() {
+  local ifaces
+  ifaces="$(get_current_interfaces_normalized)" || return 2
+  jq -e 'any(.[]; .purpose == "vlan")' <<<"$ifaces" >/dev/null 2>&1
+}
+
+# Returns 0 if a VPC interface exists, 1 if definitely not, 2 if unknown.
+is_vpc_attached() {
+  local ifaces
+  ifaces="$(get_current_interfaces_normalized)" || return 2
+  jq -e 'any(.[]; .purpose == "vpc")' <<<"$ifaces" >/dev/null 2>&1
 }
 
 is_coredns_on_node() {
@@ -173,10 +274,9 @@ is_controller_on_node() {
 }
 
 get_vlan_ip_from_config() {
-  wait_for_dns
-  linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json \
-    | jq -r '.[0].interfaces[]? | select(.purpose=="vlan") | .ipam_address // empty' \
-    | head -n1
+  local ifaces
+  ifaces="$(get_current_interfaces_normalized)" || return 1
+  jq -r '[.[] | select(.purpose=="vlan") | .ipam_address // empty] | .[0] // empty' <<<"$ifaces"
 }
 
 etcd_healthy_count() {
@@ -254,18 +354,46 @@ get_lock_owner() {
   | base64 -d 2>/dev/null || true
 }
 
+# === Helper: find the OS interface carrying a given IPv4 (strict) ===
+# Prints the interface name and returns 0 once an interface holding exactly
+# this address is present AND up; returns 1 (prints nothing) if that never
+# happens within the retry window. Never guesses a name.
+find_os_interface_for_ip() {
+    local ip_addr="${1%%/*}"
+    local retries="${2:-15}"
+    local iface=""
+
+    while [[ $retries -gt 0 ]]; do
+        # Match exact IP in column 4 (safe match)
+        iface=$(ip -o -4 addr show \
+            | awk -v ip="$ip_addr" '$4 ~ "^"ip"/" {print $2; exit}')
+
+        if [[ -n "$iface" ]]; then
+            if grep -q "state UP" <<<"$(ip link show "$iface")"; then
+                printf "%s\n" "$iface"
+                return 0
+            fi
+            log INFO "Interface $iface found but not UP yet..."
+        fi
+
+        log INFO "Waiting for an OS interface carrying $ip_addr to appear..."
+        sleep 2
+        retries=$((retries - 1))
+    done
+    return 1
+}
+
 # === Helper: get VLAN interface name (eth1 or detected by IP) ===
 get_vlan_interface_name() {
 
     wait_for_dns
 
     # -------------------------------------------------------
-    # 1. Fetch VLAN ipam_address from Linode config
+    # 1. Fetch the VLAN ipam_address from Linode (either interface
+    #    generation - see get_current_interfaces_normalized)
     # -------------------------------------------------------
     local VLAN_IP
-    VLAN_IP=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json 2>/dev/null \
-        | jq -r '.[0].interfaces[]? | select(.purpose=="vlan") | .ipam_address // empty' \
-        | head -n1)
+    VLAN_IP="$(get_vlan_ip_from_config 2>/dev/null || true)"
 
     if [[ -z "$VLAN_IP" ]]; then
         log ERROR "VLAN ipam_address not found in config."
@@ -280,47 +408,49 @@ get_vlan_interface_name() {
     # -------------------------------------------------------
     # 2. Retry detection (interface may take time to appear)
     # -------------------------------------------------------
-    local RETRIES=15
     local IFACE=""
-
-    while [[ $RETRIES -gt 0 ]]; do
-
-        # Match exact IP in column 4 (safe match)
-        IFACE=$(ip -o -4 addr show \
-            | awk -v ip="$VLAN_IP_ADDR" '$4 ~ "^"ip"/" {print $2; exit}')
-
-        if [[ -n "$IFACE" ]]; then
-            # Ensure interface is UP
-            if ip link show "$IFACE" | grep -q "state UP"; then
-                log INFO "VLAN interface detected: $IFACE"
-                printf "%s\n" "$IFACE"
-                return 0
-            else
-                log INFO "Interface $IFACE found but not UP yet..."
-            fi
-        fi
-
-        log INFO "Waiting for VLAN interface to appear..."
-        sleep 2
-        ((RETRIES--))
-    done
-
-    # -------------------------------------------------------
-    # 3. Safe fallback logic
-    # -------------------------------------------------------
-
-    log WARN "Could not auto-detect VLAN interface by IP."
-
-    # Enterprise cluster fallback → eth2
-    if [[ "${LKE_CLUSTER_TYPE,,}" == "enterprise" ]]; then
-        log WARN "Enterprise cluster fallback → returning eth2"
-        printf "%s\n" "eth2"
+    if IFACE="$(find_os_interface_for_ip "$VLAN_IP_ADDR")"; then
+        log INFO "VLAN interface detected: $IFACE"
+        printf "%s\n" "$IFACE"
         return 0
     fi
 
-    # Standard LKE fallback → eth1
-    log WARN "Standard cluster fallback → returning eth1"
-    printf "%s\n" "eth1"
+    # -------------------------------------------------------
+    # 3. No guessing.
+    # -------------------------------------------------------
+    # This used to fall back to a hard-coded eth2 (Enterprise) / eth1
+    # (Standard). But reaching this point means NO interface carries the
+    # VLAN IP - so a guessed name is by definition not the VLAN interface,
+    # and callers use the result to flush IPv6 state, add routes and install
+    # iptables DROP rules. On a Linode Interfaces node (device order not
+    # guaranteed) that guess could be the PUBLIC interface. Fail instead;
+    # under set -e the caller aborts and the pod retries, and
+    # handle_vlan_configured_but_missing_interface() deals with a VLAN that
+    # is configured at the Linode level but missing in the OS.
+    log ERROR "No OS interface carries VLAN IP $VLAN_IP_ADDR - refusing to guess an interface name."
+    return 1
+}
+
+# === Wait for this node to actually power off after a shutdown request ===
+# A shutdown request returns at once; the instance needs ~30s to power off.
+# Exiting right away (as this script used to) makes kubelet restart the
+# container on the still-running node, which then re-enters the main flow
+# mid-cycle. Instead, sit here: the container dies with the node. If the
+# node is still up after POWEROFF_WAIT_SECONDS, exit non-zero so the restart
+# re-runs the in-flight-job guard (which re-requests shutdown if needed).
+POWEROFF_WAIT_SECONDS="${POWEROFF_WAIT_SECONDS:-300}"
+wait_for_poweroff() {
+  log INFO "Shutdown requested - waiting for the node to power off (the controller applies the change and boots it)."
+  sleep "$POWEROFF_WAIT_SECONDS"
+  log WARN "Node still running ${POWEROFF_WAIT_SECONDS}s after the shutdown request. Exiting so the pod retries."
+  exit 1
+}
+
+# Prints the instance status (running/offline/shutting_down/...); rc 1 on error.
+get_linode_status() {
+  local raw
+  raw="$(linode_api GET "/linode/instances/${LINODE_ID}")" || return 1
+  jq -er '.status' <<<"$raw" 2>/dev/null
 }
 
 # === Serialized Shutdown logic ===
@@ -446,7 +576,7 @@ EOF
         -H "Content-Type: application/json" \
         -d "${TXN_PAYLOAD}")"
 
-      if echo "$RESPONSE" | grep -q '"succeeded":true'; then
+      if grep -q '"succeeded":true' <<<"$RESPONSE"; then
         # ------------------------------------------------------------
         # 3a) VERIFY: confirm we really own the lock via a range read
         #     This closes the race where leadership changes might make state ambiguous.
@@ -538,75 +668,108 @@ EOF
   done
 }
 
-# === Function: Detect Configured-But-Missing VLAN Interface and Trigger Reboot ===
+# === Read this node's /vlan-config/<LINODE_ID> job status from etcd ===
+# Prints the status ("pending"/"processing"/"completed"/"failed"), or
+# nothing if there is no job. Returns 1 if etcd could not be read.
+# Prints one field of this node's /vlan-config job (empty if no job / no
+# such field). rc 1 if etcd could not be read.
+get_config_job_status() { get_config_job_field status; }
+
+get_config_job_field() {
+  local field="$1" ep resp value
+  ep="$(get_etcd_leader_endpoint)" || return 1
+  resp="$(curl -s --max-time 10 -X POST "${ep}/v3/kv/range" \
+    -H "Content-Type: application/json" \
+    -d "{\"key\":\"$(echo -n "/vlan-config/${LINODE_ID}" | base64 -w 0)\",\"serializable\":false}")" || return 1
+  jq -e 'has("header")' <<<"$resp" >/dev/null 2>&1 || return 1
+  value="$(jq -r '.kvs[0].value // empty' <<<"$resp")"
+  [[ -z "$value" ]] && return 0
+  echo "$value" | base64 -d 2>/dev/null | jq -r --arg f "$field" '.[$f] // empty' 2>/dev/null
+}
+
+# === Function: Detect Configured-But-Missing VLAN Interface ===
+#
+# Linode reports a VLAN interface, but no OS interface carries its IP.
+# Usual causes: interfaces changed at the Linode level without a reboot
+# since (legacy config profiles only apply on boot), or the guest's network
+# bring-up failed.
+#
+# Previously this function (a) could never run - get_vlan_interface_name()
+# always falls back to eth1/eth2, so it never returned empty - and (b) if it
+# had run, it called serialized_shutdown with NO job written, i.e. powered
+# the node off with nothing ever going to boot it again. Now:
+#   - detection is strict (find_os_interface_for_ip, never guesses);
+#   - a pending/processing job means the controller is mid-cycle: wait;
+#   - a node that is ALREADY vlan-ready (customer workloads may be running
+#     on it) is never rebooted automatically - loud ERROR + container exit,
+#     for a human to look at;
+#   - a not-yet-ready node (no app pods can be on it - Kyverno gate) gets a
+#     plain Linode reboot (comes back by itself, unlike a shutdown), at most
+#     once per VLAN_RECONCILE_REBOOT_MIN_INTERVAL seconds, tracked in a node
+#     annotation so a persistent fault can't become a reboot loop.
+VLAN_RECONCILE_REBOOT_ANNOTATION="lke-private-network.linode.com/vlan-reconcile-reboot-at"
+VLAN_RECONCILE_REBOOT_MIN_INTERVAL="${VLAN_RECONCILE_REBOOT_MIN_INTERVAL:-1800}"
+
 handle_vlan_configured_but_missing_interface() {
 
-    log INFO "Checking VLAN consistency..."
+    log INFO "Checking VLAN consistency (Linode-level VLAN vs. OS interface)..."
 
+    local vlan_ip
+    if ! vlan_ip="$(get_vlan_ip_from_config)"; then
+        log ERROR "Could not read this node's interfaces from the Linode API - exiting so the pod retries (never acting on unknown state)."
+        exit 1
+    fi
+
+    if [[ -z "$vlan_ip" ]]; then
+        log INFO "No VLAN attached at the Linode level. Nothing to validate."
+        return 0
+    fi
+
+    # 30 x 2s - generous: right after boot the guest may still be bringing
+    # interfaces up.
+    if find_os_interface_for_ip "$vlan_ip" 30 >/dev/null; then
+        log INFO "VLAN IP ${vlan_ip%%/*} is present on an OS interface."
+        return 0
+    fi
+
+    log WARN "Linode reports VLAN IP $vlan_ip but no OS interface carries it."
+
+    local job_status
+    if ! job_status="$(get_config_job_status)"; then
+        log ERROR "Could not read this node's job from etcd - exiting so the pod retries."
+        exit 1
+    fi
+    if [[ "$job_status" == "pending" || "$job_status" == "processing" ]]; then
+        log INFO "A '$job_status' job exists for Linode $LINODE_ID - the controller is mid-cycle. Exiting to retry later."
+        exit 1
+    fi
+
+    local ready
+    ready="$(kubectl get node "$NODE_NAME" -o jsonpath='{.metadata.labels.vlan-ready}' 2>/dev/null || true)"
+    if [[ "$ready" == "true" ]]; then
+        log ERROR "Node $NODE_NAME is already vlan-ready (workloads may be running) but its VLAN IP $vlan_ip is on no OS interface. NOT rebooting automatically - investigate manually (see docs/TROUBLESHOOTING.md). Exiting."
+        exit 1
+    fi
+
+    local last now
+    last="$(kubectl get node "$NODE_NAME" -o json 2>/dev/null | jq -r --arg a "$VLAN_RECONCILE_REBOOT_ANNOTATION" '.metadata.annotations[$a] // empty' 2>/dev/null || true)"
+    now="$(date +%s)"
+    if [[ "$last" =~ ^[0-9]+$ ]] && (( now - last < VLAN_RECONCILE_REBOOT_MIN_INTERVAL )); then
+        log ERROR "A reconcile reboot was already requested $(( now - last ))s ago and the VLAN interface is still missing - not rebooting again (limit: one per ${VLAN_RECONCILE_REBOOT_MIN_INTERVAL}s). Needs manual investigation. Exiting."
+        exit 1
+    fi
+
+    log WARN "Node is not vlan-ready yet - requesting one Linode reboot so the VLAN interface is brought up at boot."
+    kubectl annotate node "$NODE_NAME" "${VLAN_RECONCILE_REBOOT_ANNOTATION}=${now}" --overwrite >/dev/null 2>&1 || \
+        log WARN "Could not record the reboot annotation (continuing)."
     wait_for_dns
-
-    CONFIG_JSON=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json)
-    VLAN_ATTACHED=$(echo "$CONFIG_JSON" | jq -r '.[0].interfaces[]? | select(.purpose=="vlan") | .purpose' | head -n1)
-
-    if [[ "$VLAN_ATTACHED" != "vlan" ]]; then
-        log INFO "No VLAN attached in config. Nothing to validate."
-        return 0
+    if [[ "${INTERFACE_GENERATION:-legacy_config}" == "legacy_config" && -n "${CONFIG_ID:-}" ]]; then
+        linode-cli linodes reboot "$LINODE_ID" --config_id "$CONFIG_ID" >/dev/null || { log ERROR "Reboot request failed - exiting so the pod retries."; exit 1; }
+    else
+        linode-cli linodes reboot "$LINODE_ID" >/dev/null || { log ERROR "Reboot request failed - exiting so the pod retries."; exit 1; }
     fi
-
-    VLAN_INTERFACE=$(get_vlan_interface_name)
-
-    if [[ -n "$VLAN_INTERFACE" ]]; then
-        log INFO "VLAN interface present in OS ($VLAN_INTERFACE)."
-        return 0
-    fi
-
-    log WARN "VLAN attached in config but OS interface missing."
-
-    # -------------------------------------------------------
-    # Check etcd desired state before acting
-    # -------------------------------------------------------
-
-    DESIRED_KEY="/vlan-config/${LINODE_ID}"
-    ETCD_PRIMARY=$(get_etcd_leader_endpoint)
-
-    RESPONSE=$(curl -s -X POST \
-      "${ETCD_PRIMARY}/v3/kv/range" \
-      -H "Content-Type: application/json" \
-      -d "{
-            \"key\": \"${BASE64_KEY}\",
-            \"serializable\": false
-          }")
-
-    VALUE=$(echo "$RESPONSE" | jq -r '.kvs[0].value // empty')
-
-    if [[ -z "$VALUE" ]]; then
-        log WARN "No desired config found in etcd. Skipping auto-repair."
-        return 0
-    fi
-
-    DESIRED_JSON=$(echo "$VALUE" | base64 -d)
-    STATUS=$(echo "$DESIRED_JSON" | jq -r '.status')
-
-    log INFO "etcd desired status = $STATUS"
-
-    # -------------------------------------------------------
-    # If controller still pending → do nothing
-    # -------------------------------------------------------
-
-    if [[ "$STATUS" == "pending" ]]; then
-        log INFO "Controller has not completed config application yet. Waiting."
-        return 0
-    fi
-
-    # -------------------------------------------------------
-    # If controller marked applied but interface missing,
-    # request a clean shutdown so controller can re-evaluate
-    # -------------------------------------------------------
-
-    log INFO "Interface missing but config applied. Initiating shutdown for reconciliation."
-
-    serialized_shutdown
-    exit 0
+    log INFO "Reboot requested. Waiting for it..."
+    sleep infinity
 }
 
 
@@ -640,6 +803,14 @@ configure_vlan_ew_firewall() {
 }
 
 # === Attach only VPC interface when VLAN is already present ===
+# Returns 0 = nothing to do, 2 = a controller job was written (caller must
+# serialized_shutdown so the controller can apply it and boot the node),
+# anything else = error.
+#
+# NOTE: this used to config-update the legacy profile directly and return 2
+# WITHOUT writing a controller job - the caller then powered the node off
+# and nothing ever booted it again. Every interface change now goes through
+# a verified /vlan-config/<id> job, for both interface generations.
 attach_vpc_interface_only() {
   if [[ "${ENABLE_VPC_INTERFACE,,}" != "true" ]]; then
     log INFO "VPC interface management disabled."
@@ -651,33 +822,52 @@ attach_vpc_interface_only() {
     return 3
   fi
 
-  if is_vpc_attached; then
+  local current rc=0
+  current="$(get_current_interfaces_normalized)" || return 4
+
+  if jq -e 'any(.[]; .purpose=="vpc")' <<<"$current" >/dev/null; then
     log INFO "VPC already attached."
     return 0
   fi
 
   log INFO "Attaching VPC interface (subnet_id=$VPC_SUBNET_ID)..."
-
-  local current base updated
-  current="$(get_current_interfaces)"
-
-  # For Standard LKE, current may be [] (implicit public). That's OK.
-  # For Enterprise, current must contain both vpc+public; build_base will enforce that.
-  base="$(build_base_interfaces "$current")" || return $?
-
-  # If standard base synthesized public, we can safely append VPC now.
-  updated="$(echo "$base" | jq -c --argjson subnet_id "$VPC_SUBNET_ID" \
-    '. + [{ "purpose":"vpc", "subnet_id":$subnet_id }]')"
-
   log INFO "==== CURRENT INTERFACES ===="
   echo "$current" | jq .
-  log INFO "==== UPDATED INTERFACES ===="
-  echo "$updated" | jq .
 
-  wait_for_dns
-  linode-cli linodes config-update "$LINODE_ID" "$CONFIG_ID" --interfaces "$updated"
+  local desired
+  if [[ "${INTERFACE_GENERATION:-legacy_config}" == "linode" ]]; then
+    if [[ "$(jq 'length' <<<"$current")" -ge 3 ]]; then
+      log ERROR "Linode $LINODE_ID already has 3 interfaces (the Linode Interfaces maximum) - cannot add a VPC interface."
+      return 5
+    fi
+    desired="$(jq -n --arg linode_id "$LINODE_ID" --argjson subnet "$VPC_SUBNET_ID" --argjson cur "$current" '{
+        linode_id: ($linode_id|tonumber),
+        interface_generation: "linode",
+        add_interfaces: [ {vpc: {subnet_id: $subnet}} ],
+        interfaces: ($cur + [{purpose:"vpc", subnet_id:$subnet}]),
+        status: "pending"
+      }')"
+  else
+    local base updated
+    # For Standard LKE, current may be [] (implicit public). That's OK.
+    # For Enterprise, current must contain both vpc+public; build_base will enforce that.
+    base="$(build_base_interfaces "$current")" || return $?
+    updated="$(echo "$base" | jq -c --argjson subnet_id "$VPC_SUBNET_ID" \
+      '. + [{ "purpose":"vpc", "subnet_id":$subnet_id }]')"
+    desired="$(jq -n --arg linode_id "$LINODE_ID" --arg cfg "$CONFIG_ID" --argjson interfaces "$updated" '{
+        linode_id: ($linode_id|tonumber),
+        interface_generation: "legacy_config",
+        current_config_id: ($cfg|tonumber),
+        interfaces: $interfaces,
+        status: "pending"
+      }')"
+  fi
 
-  log INFO "VPC interface added."
+  log INFO "==== DESIRED JOB ===="
+  echo "$desired" | jq .
+
+  write_config_job "$desired" || return 6
+  log INFO "VPC attach job written - controller will apply it while the node is offline."
   return 2
 }
 
@@ -846,29 +1036,34 @@ harden_vlan_interface_ipv6() {
 
     log INFO "Hardening VLAN interface $IFACE against stray IPv6 SLAAC/RA state..."
 
-    set +e
-    sysctl -w "net.ipv6.conf.${IFACE}.accept_ra=0" >/dev/null 2>&1
-    sysctl -w "net.ipv6.conf.${IFACE}.autoconf=0" >/dev/null 2>&1
+    # No set +e/-e here (it would re-enable errexit in callers that run
+    # with it off); every command is individually non-fatal instead.
+    sysctl -w "net.ipv6.conf.${IFACE}.accept_ra=0" >/dev/null 2>&1 || true
+    sysctl -w "net.ipv6.conf.${IFACE}.autoconf=0" >/dev/null 2>&1 || true
 
-    # scope global only - deliberately leaves the harmless, kernel-managed
-    # fe80::/64 link-local connected route alone. That route is a normal,
-    # expected side effect of the interface having any link-local address at
-    # all (which every interface always does) and isn't part of the bug
-    # being fixed here - only global-scope (default/RA-learned) routes are.
-    local STRAY_ROUTES
-    STRAY_ROUTES=$(ip -6 route show dev "$IFACE" scope global 2>/dev/null)
+    # IPv6 routes carry no real scope in iproute2 (`scope global` matches
+    # every route, including the kernel's fe80::/64), so filter by
+    # destination: keep link-local (fe80::/...) and multicast (ff00::/8),
+    # remove everything else (RA-learned default, SLAAC GUA prefixes).
+    local STRAY_ROUTES dest i
+    STRAY_ROUTES=$(ip -6 route show dev "$IFACE" 2>/dev/null | awk '$1 !~ /^(fe80:|ff00:|multicast)/' || true)
     if [[ -n "$STRAY_ROUTES" ]]; then
-        log WARN "Found existing global-scope IPv6 route(s) via $IFACE - flushing (the VLAN interface must never carry default-route responsibility): $STRAY_ROUTES"
-        ip -6 route flush dev "$IFACE" scope global
+        log WARN "Found non-link-local IPv6 route(s) via $IFACE - removing (the VLAN interface must never carry default-route responsibility): $(tr '\n' ';' <<<"$STRAY_ROUTES")"
+        while read -r dest _; do
+            [[ -z "$dest" ]] && continue
+            # a dev can hold several routes for one dest (e.g. two RA defaults)
+            for i in 1 2 3 4 5; do
+                ip -6 route del "$dest" dev "$IFACE" >/dev/null 2>&1 || break
+            done
+        done <<<"$STRAY_ROUTES"
     fi
 
     local STRAY_ADDRS
-    STRAY_ADDRS=$(ip -6 addr show dev "$IFACE" scope global 2>/dev/null | awk '/inet6/ {print $2}')
+    STRAY_ADDRS=$(ip -6 addr show dev "$IFACE" scope global 2>/dev/null | awk '/inet6/ {print $2}' || true)
     if [[ -n "$STRAY_ADDRS" ]]; then
         log WARN "Found existing global-scope IPv6 address(es) on $IFACE - flushing (the VLAN interface should only ever carry a link-local IPv6 address): $STRAY_ADDRS"
-        ip -6 addr flush dev "$IFACE" scope global
+        ip -6 addr flush dev "$IFACE" scope global >/dev/null 2>&1 || true
     fi
-    set -e
 
     log INFO "VLAN interface $IFACE IPv6 hardening complete (accept_ra=0, autoconf=0, no global IPv6 address/route remaining)."
 }
@@ -963,6 +1158,14 @@ create_and_attach_firewall() {
 
     if [[ "$ENABLE_FIREWALL" != "true" ]]; then
         log INFO "Skipping firewall creation as ENABLE_FIREWALL is set to false."
+        return 0
+    fi
+
+    # Linode Interfaces instances do not accept a firewall device of type
+    # "linode" (firewalls attach per interface there instead). This
+    # function's whole approach is device-level, so it cannot apply.
+    if [[ "${INTERFACE_GENERATION:-legacy_config}" == "linode" ]]; then
+        log WARN "Linode $LINODE_ID uses Linode Interfaces - device-level Cloud Firewall attachment is not supported there; skipping ENABLE_FIREWALL. Attach a firewall to the public interface instead if needed."
         return 0
     fi
 
@@ -1083,10 +1286,6 @@ create_and_attach_firewall() {
     fi
 }
 
-get_current_interfaces() {
-  wait_for_dns
-  linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json | jq '.[0].interfaces'
-}
 
 build_base_interfaces() {
   local current="$1"
@@ -1161,14 +1360,21 @@ configure_interfaces() {
 
   wait_for_dns
 
+  if [[ "${INTERFACE_GENERATION:-legacy_config}" == "linode" ]]; then
+    configure_interfaces_linode_generation
+    return $?
+  fi
+
   CONFIG_ID=$(linode-cli linodes configs-list "$LINODE_ID" --json | jq -r '.[0].id')
-  if [[ -z "$CONFIG_ID" ]]; then
+  if [[ -z "$CONFIG_ID" || "$CONFIG_ID" == "null" ]]; then
     log ERROR "Unable to determine active config ID."
     return 20
   fi
 
-  cfg_json=$(linode-cli linodes config-view "$LINODE_ID" "$CONFIG_ID" --json | jq '.[0]')
-  current_interfaces=$(echo "$cfg_json" | jq -c '.interfaces // []')
+  if ! current_interfaces="$(get_current_interfaces_normalized)"; then
+    log ERROR "Unable to read current interfaces - not writing a job (never act on unknown state)."
+    return 21
+  fi
 
   log INFO "==== CURRENT INTERFACES ===="
   echo "$current_interfaces" | jq .
@@ -1276,21 +1482,94 @@ configure_interfaces() {
       --argjson interfaces "$updated_interfaces" \
       '{
         linode_id: ($linode_id|tonumber),
+        interface_generation: "legacy_config",
         current_config_id: ($current_config_id|tonumber),
         interfaces: $interfaces,
         status: "pending"
       }')
 
+  write_config_job "$DESIRED_JSON" || exit 1
+  log INFO "Initiating shutdown. Controller will reconcile."
+  serialized_shutdown
+  wait_for_poweroff
+}
+
+# Linode Interfaces variant: the job lists only the interface objects to
+# ADD (Linode Interfaces are added individually; existing ones are never
+# touched, so there is no ordering/preservation problem to solve here).
+configure_interfaces_linode_generation() {
+  local want_vlan="${ENABLE_VLAN,,}" want_vpc="${ENABLE_VPC_INTERFACE,,}"
+  local current adds desired
+  if ! current="$(get_current_interfaces_normalized)"; then
+    log ERROR "Unable to read current Linode Interfaces - not writing a job (never act on unknown state)."
+    return 21
+  fi
+
+  log INFO "==== CURRENT LINODE INTERFACES (normalized) ===="
+  echo "$current" | jq .
+
+  adds='[]'
+  if [[ "$want_vlan" == "true" ]] && ! jq -e 'any(.[]; .purpose=="vlan")' <<<"$current" >/dev/null; then
+    if [[ -z "$VLAN_LABEL" || -z "$IP_ADDRESS" ]]; then
+      log ERROR "VLAN requested but VLAN_LABEL or IP_ADDRESS missing."
+      return 12
+    fi
+    adds="$(jq -c --arg l "$VLAN_LABEL" --arg ip "$IP_ADDRESS" '. + [{vlan:{vlan_label:$l, ipam_address:$ip}}]' <<<"$adds")"
+  fi
+  if [[ "$want_vpc" == "true" ]] && ! jq -e 'any(.[]; .purpose=="vpc")' <<<"$current" >/dev/null; then
+    if [[ -z "$VPC_SUBNET_ID" ]]; then
+      log ERROR "VPC requested but VPC_SUBNET_ID missing."
+      return 13
+    fi
+    adds="$(jq -c --argjson s "$VPC_SUBNET_ID" '. + [{vpc:{subnet_id:$s}}]' <<<"$adds")"
+  fi
+
+  if [[ "$(jq 'length' <<<"$adds")" -eq 0 ]]; then
+    log INFO "Nothing to add - requested interfaces already present."
+    return 0
+  fi
+
+  local total
+  total=$(( $(jq 'length' <<<"$current") + $(jq 'length' <<<"$adds") ))
+  if (( total > 3 )); then
+    log ERROR "Adding $(jq -c . <<<"$adds") would give Linode $LINODE_ID $total interfaces - Linode Interfaces allow at most 3 (current: $(jq -c '[.[].purpose]' <<<"$current")). Not touching this node. Sleeping to avoid a crash loop."
+    sleep infinity
+  fi
+
+  desired="$(jq -n --arg linode_id "$LINODE_ID" --argjson adds "$adds" --argjson cur "$current" '{
+      linode_id: ($linode_id|tonumber),
+      interface_generation: "linode",
+      add_interfaces: $adds,
+      interfaces: ($cur + [ $adds[] | if .vlan then {purpose:"vlan", label:.vlan.vlan_label, ipam_address:.vlan.ipam_address} else {purpose:"vpc", subnet_id:.vpc.subnet_id} end ]),
+      status: "pending"
+    }')"
+
+  log INFO "==== DESIRED JOB (Linode Interfaces) ===="
+  echo "$desired" | jq .
+
+  write_config_job "$desired" || exit 1
+  log INFO "Initiating shutdown. Controller will add the interface(s) while offline and boot the node."
+  serialized_shutdown
+  wait_for_poweroff
+}
+
+# Writes a /vlan-config/<LINODE_ID> job and verifies it by read-back.
+# Returns 0 only when etcd provably holds exactly this value. Never shuts
+# anything down itself.
+write_config_job() {
+  DESIRED_JSON="$1"
   DESIRED_KEY="/vlan-config/${LINODE_ID}"
   log INFO "==== DESIRED_KEY is DESIRED_KEY='$DESIRED_KEY' ===="
   if [[ -z "${ETCD_ENDPOINTS:-}" ]]; then
     log ERROR "ETCD_ENDPOINTS is not set. Cannot store desired config. Aborting."
-    exit 1
+    return 1
   fi
-  ETCD_PRIMARY=$(get_etcd_leader_endpoint)
+  # No set +e/-e toggling in here: this runs inside callers that rely on
+  # their own errexit state (see attach_vpc_interface_only's callers).
+  ETCD_PRIMARY=$(get_etcd_leader_endpoint) || ETCD_PRIMARY=""
   if [[ -z "$ETCD_PRIMARY" ]]; then
     log ERROR "ETCD_PRIMARY derived from ETCD_ENDPOINTS is empty. ETCD_ENDPOINTS='$ETCD_ENDPOINTS'"
-    exit 1
+    return 1
   fi
 
   # NOTE: GNU base64 wraps output at 76 chars by default, inserting literal
@@ -1299,13 +1578,11 @@ configure_interfaces() {
   # multiple lines - and those raw newlines land inside a JSON string literal
   # in the curl -d payload below, which etcd's gRPC-gateway rejects with
   # "invalid character '\n' in string literal" (HTTP 400). Always use -w 0.
-  set +e
+  RC=0
   RESP="$(curl -sS -w "\nCURL_EXIT=%{exitcode}\nHTTP=%{http_code}\n" \
     -X POST "${ETCD_PRIMARY}/v3/kv/put" \
     -H "Content-Type: application/json" \
-    -d "{\"key\":\"$(echo -n "$DESIRED_KEY" | base64 -w 0)\",\"value\":\"$(echo -n "$DESIRED_JSON" | base64 -w 0)\"}")"
-  RC=$?
-  set -e
+    -d "{\"key\":\"$(echo -n "$DESIRED_KEY" | base64 -w 0)\",\"value\":\"$(echo -n "$DESIRED_JSON" | base64 -w 0)\"}")" || RC=$?
 
   # NOTE: previously this only checked for a total connection failure (RC != 0
   # or HTTP=000). Any *other* non-200 response (e.g. a transient 503/timeout
@@ -1314,12 +1591,12 @@ configure_interfaces() {
   # shutdown with no durable job actually written - stranding the node
   # offline forever with nothing for the controller to reconcile. Require an
   # explicit HTTP=200 instead of just "not a total failure".
-  HTTP_CODE="$(echo "$RESP" | grep -oE 'HTTP=[0-9]+' | cut -d= -f2)"
+  HTTP_CODE="$(echo "$RESP" | grep -oE 'HTTP=[0-9]+' | cut -d= -f2)" || HTTP_CODE=""
 
   if [[ $RC -ne 0 || "$HTTP_CODE" != "200" ]]; then
     log ERROR "Failed to write desired config to etcd via ${ETCD_PRIMARY} (curl_rc=$RC, http=$HTTP_CODE). Response:"
     echo "$RESP"
-    exit 1
+    return 1
   fi
 
   # Read-back verification: don't trust a 200 alone - confirm etcd actually
@@ -1330,24 +1607,20 @@ configure_interfaces() {
   log INFO "Verifying etcd write via read-back..."
   EXPECTED_VALUE_B64="$(echo -n "$DESIRED_JSON" | base64 -w 0)"
 
-  set +e
   VERIFY_RESP="$(curl -sS -X POST "${ETCD_PRIMARY}/v3/kv/range" \
     -H "Content-Type: application/json" \
-    -d "{\"key\":\"$(echo -n "$DESIRED_KEY" | base64 -w 0)\"}")"
-  set -e
+    -d "{\"key\":\"$(echo -n "$DESIRED_KEY" | base64 -w 0)\"}")" || VERIFY_RESP=""
 
-  VERIFY_VALUE_B64="$(echo "$VERIFY_RESP" | jq -r '.kvs[0].value // empty')"
+  VERIFY_VALUE_B64="$(echo "$VERIFY_RESP" | jq -r '.kvs[0].value // empty' 2>/dev/null)" || VERIFY_VALUE_B64=""
 
   if [[ "$VERIFY_VALUE_B64" != "$EXPECTED_VALUE_B64" ]]; then
     log ERROR "etcd read-back verification failed - write did not durably commit. Aborting (no shutdown)."
     log INFO "Verify response: $VERIFY_RESP"
-    exit 1
+    return 1
   fi
 
   log INFO "Desired config stored in etcd (verified via read-back)."
-  log INFO "Initiating shutdown. Controller will reconcile."
-  serialized_shutdown
-  exit 0
+  return 0
 }
 
 # === VLAN Ready Label + Taint Helpers ===
@@ -1451,6 +1724,61 @@ clear_scale_down_disabled() {
     kubectl annotate node "$NODE_NAME" cluster-autoscaler.kubernetes.io/scale-down-disabled- 2>/dev/null || true
 }
 
+# === In-flight job guard ===
+# If this node already has a pending/processing /vlan-config job, never
+# start a second change (that would allocate a second VLAN IP and overwrite
+# the job the controller may be acting on right now).
+#   - pending, or processing with phase "awaiting_offline": the controller
+#     is (or will be) waiting for THIS node to power off, and we restarted
+#     between writing the job and shutting down. Finish the cycle with the
+#     EXISTING job. (The controller claims a job - status processing - the
+#     moment it sees it, before the node is offline; treating that as
+#     "hands off" deadlocked: nobody powered the node off, the job timed out.
+#     Seen live on LKE Standard.)
+#   - processing with any other phase ("applying"): the controller is
+#     changing interfaces / booting. Wait in place for it to finish (no
+#     exit 1 loop - that only drives CrashLoopBackOff).
+finish_cycle_with_existing_job() {
+    log WARN "$1 Completing that cycle with the existing job."
+    if LIN_STATUS="$(get_linode_status)" && [[ "$LIN_STATUS" == "shutting_down" || "$LIN_STATUS" == "offline" ]]; then
+        log INFO "Linode $LINODE_ID is already '$LIN_STATUS' - not requesting shutdown again."
+    else
+        serialized_shutdown
+    fi
+    wait_for_poweroff
+}
+
+IN_FLIGHT_WAIT_SECONDS="${IN_FLIGHT_WAIT_SECONDS:-900}"
+IN_FLIGHT_POLL_SECONDS="${IN_FLIGHT_POLL_SECONDS:-15}"
+run_in_flight_job_guard() {
+    local in_flight_waited=0
+    while true; do
+        if ! EXISTING_JOB_STATUS="$(get_config_job_status)"; then
+            log ERROR "Could not read this node's job state from etcd. Exiting to allow pod restart."
+            exit 1
+        fi
+        if [[ "$EXISTING_JOB_STATUS" == "pending" ]]; then
+            finish_cycle_with_existing_job "A pending job for Linode $LINODE_ID already exists but the node is still running (previous run did not reach shutdown)."
+        fi
+        [[ "$EXISTING_JOB_STATUS" == "processing" ]] || break
+
+        if ! EXISTING_JOB_PHASE="$(get_config_job_field phase)"; then
+            log ERROR "Could not read this node's job phase from etcd. Exiting to allow pod restart."
+            exit 1
+        fi
+        if [[ "$EXISTING_JOB_PHASE" == "awaiting_offline" ]]; then
+            finish_cycle_with_existing_job "The controller is waiting for Linode $LINODE_ID to power off, but it is still running (previous run did not reach shutdown)."
+        fi
+        if (( in_flight_waited >= IN_FLIGHT_WAIT_SECONDS )); then
+            log ERROR "Job for Linode $LINODE_ID still 'processing' (phase '${EXISTING_JOB_PHASE:-none}') after ${in_flight_waited}s. Exiting to allow pod restart."
+            exit 1
+        fi
+        log INFO "The controller is processing a job for Linode $LINODE_ID (phase '${EXISTING_JOB_PHASE:-none}') - waiting for it to finish before doing anything."
+        sleep "$IN_FLIGHT_POLL_SECONDS"
+        in_flight_waited=$(( in_flight_waited + IN_FLIGHT_POLL_SECONDS ))
+    done
+}
+
 # ------------------------------------------------------------
 # Test seam: lets tests/bash `source` this script and call its functions
 # directly (e.g. build_base_interfaces, configure_interfaces,
@@ -1535,15 +1863,23 @@ if [[ -z "$LINODE_ID" ]]; then
     exit 1
 fi
 
-wait_for_dns
-CONFIG_ID=$(linode-cli linodes configs-list "$LINODE_ID" --json | jq -r '.[0].id')
+if ! INTERFACE_GENERATION="$(detect_interface_generation)"; then
+    log ERROR "Could not determine the interface generation of Linode $LINODE_ID. Exiting to allow pod restart."
+    exit 1
+fi
+export INTERFACE_GENERATION
+log INFO "Interface generation of Linode $LINODE_ID: $INTERFACE_GENERATION"
 
-if [ -z "$CONFIG_ID" ]; then
+wait_for_dns
+CONFIG_ID=$(linode-cli linodes configs-list "$LINODE_ID" --json 2>/dev/null | jq -r '.[0].id // empty' 2>/dev/null || true)
+
+if [[ -z "$CONFIG_ID" && "$INTERFACE_GENERATION" == "legacy_config" ]]; then
     log ERROR "Failed to retrieve configuration ID for Linode ID $LINODE_ID"
     exit 1
 fi
 
-log INFO "Linode ID: $LINODE_ID, Config ID: $CONFIG_ID"
+log INFO "Linode ID: $LINODE_ID, Config ID: ${CONFIG_ID:-<none>}, interface generation: $INTERFACE_GENERATION"
+
 
 # === Main Logic ===
 
@@ -1618,6 +1954,9 @@ if [[ "$ENABLE_NAT_FLEET_LC" == "true" ]]; then
     fi
 fi
 
+# === In-flight job guard (see run_in_flight_job_guard) ===
+run_in_flight_job_guard
+
 # --------------------------------------------------
 # MODE 1: No VLAN and No VPC Requested
 # --------------------------------------------------
@@ -1645,17 +1984,18 @@ if [[ "$ENABLE_VLAN_L" != "true" && "$ENABLE_VPC_L" == "true" ]]; then
 
     log INFO "Checking VPC interface state..."
 
-    set +e
-    attach_vpc_interface_only
-    RESULT=$?
-    set -e
+    # `|| RESULT=$?`, not set +e/-e around a bare call: errexit is then
+    # ignored for the whole call even if a nested helper re-enables `set -e`
+    # (that happened live - the intended `return 2` killed the script
+    # between writing the job and shutting the node down).
+    RESULT=0
+    attach_vpc_interface_only || RESULT=$?
 
     case "$RESULT" in
         2)
             log INFO "VPC interface added. Initiating serialized shutdown for controller reconciliation..."
             serialized_shutdown
-            log INFO "Shutdown initiated. Exiting cleanly."
-            exit 0
+            wait_for_poweroff
             ;;
         0)
             log INFO "VPC already attached. No shutdown required."
@@ -1689,28 +2029,30 @@ log INFO "Checking existing VLAN/VPC attachment state for Linode instance $LINOD
 VLAN_PRESENT=false
 VPC_PRESENT=false
 
-if is_vlan_attached; then
-    VLAN_PRESENT=true
+RC_VLAN=0; is_vlan_attached || RC_VLAN=$?
+RC_VPC=0; is_vpc_attached || RC_VPC=$?
+if [[ $RC_VLAN -eq 2 || $RC_VPC -eq 2 ]]; then
+    log ERROR "Could not read this node's interfaces from the Linode API. Exiting to allow pod restart (never acting on unknown state)."
+    exit 1
 fi
-if is_vpc_attached; then
-    VPC_PRESENT=true
-fi
+[[ $RC_VLAN -eq 0 ]] && VLAN_PRESENT=true
+[[ $RC_VPC -eq 0 ]] && VPC_PRESENT=true
 
 log INFO "State summary: VLAN_PRESENT=${VLAN_PRESENT}, ENABLE_VPC_INTERFACE=${ENABLE_VPC_INTERFACE}, VPC_PRESENT=${VPC_PRESENT}"
 
 # 2a) If VLAN is attached and VPC is either disabled or already attached => just do routes/firewall and iptables, no reboot
 if [[ "$VLAN_PRESENT" == true && "$ENABLE_VPC_L" == "true" && "$VPC_PRESENT" == false ]]; then
     log INFO "VLAN is attached but VPC interface is missing. Attaching VPC and rebooting once..."
-    set +e
-    attach_vpc_interface_only
-    RESULT=$?
-    set -e
+    # `|| RESULT=$?`, not set +e/-e around a bare call: errexit is then
+    # ignored for the whole call even if a nested helper re-enables `set -e`
+    # (that happened live - the intended `return 2` killed the script
+    # between writing the job and shutting the node down).
+    RESULT=0
+    attach_vpc_interface_only || RESULT=$?
     if [[ "$RESULT" -eq 2 ]]; then
       log INFO "VPC attached now. Rebooting once..."
       serialized_shutdown
-      sleep 300
-      log WARN "Node did not reboot as expected after VPC attach. Sleeping to avoid loop."
-      sleep infinity
+      wait_for_poweroff
     elif [[ "$RESULT" -eq 0 ]]; then
       log INFO "VPC already satisfied. No reboot needed."
     else
@@ -1725,7 +2067,19 @@ fi
 #     => No config-update, no reboot; just routes/firewall/iptables.
 if [[ "$VLAN_PRESENT" == true ]]; then
     log INFO "VLAN is attached and VPC state is satisfied (either disabled or already present). Skipping config-update and reboot."
-    harden_vlan_interface_ipv6 "$(get_vlan_interface_name)"
+    if ! VLAN_IFACE_NOW="$(get_vlan_interface_name)" || [[ -z "$VLAN_IFACE_NOW" ]]; then
+        log ERROR "VLAN is attached at the Linode level but its OS interface could not be identified. Exiting to allow pod restart."
+        exit 1
+    fi
+    log INFO "VLAN OS interface: $VLAN_IFACE_NOW"
+    # Any VLAN interface counts as "attached" (unchanged, deliberate:
+    # strict label matching would make a later VLAN_LABEL edit reboot every
+    # node to add a second VLAN). Make a mismatch visible, though.
+    CURRENT_VLAN_LABELS="$(get_current_interfaces_normalized 2>/dev/null | jq -r '[.[] | select(.purpose=="vlan") | .label // empty] | join(",")' 2>/dev/null || true)"
+    if [[ -n "$CURRENT_VLAN_LABELS" && ",${CURRENT_VLAN_LABELS}," != *",${VLAN_LABEL},"* ]]; then
+        log WARN "This node's VLAN interface is on '${CURRENT_VLAN_LABELS}', not the configured VLAN_LABEL '${VLAN_LABEL}'. Treating it as attached (no change made)."
+    fi
+    harden_vlan_interface_ipv6 "$VLAN_IFACE_NOW"
     push_route
     push_nat_gateway_route
     create_and_attach_firewall
@@ -1737,7 +2091,7 @@ if [[ "$VLAN_PRESENT" == true ]]; then
 fi
 
 # 3) VLAN is not attached => allocate VLAN IP and build interfaces list (VLAN + optional VPC), then reboot ONCE
-log ERROR "VLAN is not attached. Proceeding with VLAN (and optional VPC) configuration..."
+log INFO "VLAN is not attached. Proceeding with VLAN (and optional VPC) configuration..."
 MAX_RETRIES=5
 RETRY_COUNT=0
 SUCCESS=false
@@ -1790,12 +2144,21 @@ log INFO "Building interface JSON and updating the config..."
 
 
 # === Check VLAN is attached after attachment and then reboot ONCE ===
-if ! is_vlan_attached; then
-    log ERROR "VLAN is not attached. Proceeding with enterprise-safe configuration..."
-    configure_interfaces
+RC_VLAN=0; is_vlan_attached || RC_VLAN=$?
+if [[ $RC_VLAN -eq 1 ]]; then
+    log INFO "VLAN is not attached. Proceeding with configuration (interface generation: $INTERFACE_GENERATION)..."
+    configure_interfaces || { log ERROR "configure_interfaces failed (rc=$?). Exiting to allow pod restart."; exit 1; }
     exit 0
+elif [[ $RC_VLAN -eq 2 ]]; then
+    log ERROR "Could not re-read interfaces before configuring. Exiting to allow pod restart."
+    exit 1
 else
-    log INFO "VLAN already attached. Continuing normal flow..."
+    # Attached between the first check and now (should not happen). Never
+    # mark ready from here - routes/firewall have not been applied. Restart
+    # so the normal VLAN-present path runs. The IP just allocated is left
+    # for the reconciler (it is attached nowhere, so it will be released).
+    log WARN "VLAN became attached during this run - restarting so the VLAN-present path applies routes/firewall."
+    exit 1
 fi
 
 # === No EXIT-trap IP release here, deliberately ===

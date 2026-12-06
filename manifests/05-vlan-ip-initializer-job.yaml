@@ -106,6 +106,12 @@ spec:
             configMapKeyRef:
               name: vlan-manager-config
               key: SUBNET
+        - name: VLAN_GATEWAY_IP
+          valueFrom:
+            configMapKeyRef:
+              name: vlan-manager-config
+              key: VLAN_GATEWAY_IP
+              optional: true
         - name: REGION
           valueFrom:
             configMapKeyRef:

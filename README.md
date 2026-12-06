@@ -10,7 +10,7 @@ It works for both **LKE Standard** and **LKE Enterprise** clusters — the inter
 
 1. A DaemonSet, `vlan-manager`, runs on every worker node and checks whether that node's Linode config already has a VLAN interface attached.
 2. If not, it allocates a free IP from your VLAN subnet via `vlan-ip-controller` (a small REST API backed by etcd, using an atomic compare-and-swap so concurrent nodes can never grab the same IP), writes the desired interface configuration into etcd, and shuts the node down.
-3. `vlan-config-controller` (leader-elected, watching etcd) notices the pending job, calls the Linode API to update the node's config with the new interface, and the node boots back up.
+3. `vlan-config-controller` (leader-elected, watching etcd) notices the pending job, waits for the node to be powered off, applies the interface change through the Linode API, and boots the node back up. How the change is applied depends on the node's interface model (see [Linode interface models](#linode-interface-models)). If the change fails, the controller still boots the node on its old interfaces and marks the job `failed`; it never leaves a node powered off.
 4. `vlan-manager` starts again on boot, confirms the VLAN interface is now present, pushes any configured static routes/firewall rules/`iptables` hardening, and labels the node `vlan-ready=true`. A Kyverno policy requires that label via `nodeSelector` on every application pod — that, not the node's `vlan-not-ready` taint (which is permanent and deliberately never removed), is what actually unblocks scheduling there (see [Architecture components](#architecture-components) below).
 
 This repeats for every node, including ones added later by scaling the pool up manually or via the cluster autoscaler (with caveats — see [Autoscaling caveats](#autoscaling-caveats) below).
@@ -34,13 +34,27 @@ Set `LKE_CLUSTER_TYPE` in `manifests/00-vlan-manager-configmap.yaml` to `standar
 | Typical CNI | Calico | Cilium |
 | `ENABLE_FIREWALL` | Honored as configured | **Always ignored/skipped** — LKE-E ships its own managed firewall, and this feature's rules are Calico-specific (see [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), entry 11) |
 
-VLAN interface detection itself doesn't rely on guessing a name — `get_vlan_interface_name()` in `scripts/02-script-vlan-attach.sh` looks up the real IP address Linode assigned to the VLAN interface and matches it against the node's live interfaces, only falling back to the table above if that lookup times out.
+VLAN interface detection doesn't rely on guessing a name. `get_vlan_interface_name()` in `scripts/02-script-vlan-attach.sh` looks up the IP address Linode assigned to the VLAN interface and matches it against the node's live interfaces. If no interface carries that address it fails and the pod retries; it never falls back to an assumed name, because routes, IPv6 hardening and `iptables` rules are applied to whatever name it returns.
+
+### Linode interface models
+
+Linode has two network interface models, reported per instance as `interface_generation`. The automation detects the model of each node on every run and supports both, including mixed clusters:
+
+| | Configuration-profile interfaces (`legacy_config`) | Linode Interfaces (`linode`) |
+|---|---|---|
+| Used by | LKE Standard; LKE Enterprise before Kubernetes v1.35 | LKE Enterprise on Kubernetes v1.35 and later |
+| Where interfaces live | Inside the node's configuration profile | Separate objects under `/linode/instances/{id}/interfaces` |
+| How the VLAN is added | `config-update` with the full interface list, then boot with that profile | One `POST` per new interface while the node is powered off, then boot |
+| Interface limit | Profile limit | 3 per node. LKE Enterprise nodes already have VPC + public, so the VLAN is the last one |
+| `ENABLE_FIREWALL` | As in the table above | Skipped (device-level Cloud Firewalls can't be attached to these nodes; firewalls are per interface) |
+
+Both models still need a shutdown and a boot: Linode only allows interface changes while the node is powered off. Each job in etcd records which model it was written for, so a job created before an upgrade is still applied the old way.
 
 ---
 
 ## Features
 
-- Fully automated, continuous VLAN (and optional VPC) attachment via `00-Orchestration-Script.sh` and the `vlan-manager` DaemonSet — works for nodes present at deploy time and nodes added later
+- Fully automated, continuous VLAN (and optional VPC) attachment via `00-Orchestration-script.sh` and the `vlan-manager` DaemonSet — works for nodes present at deploy time and nodes added later
 - Atomic, etcd-backed IP allocation (compare-and-swap) — safe under concurrent node onboarding
 - Site-to-Site VPN support: static routes pushed onto the VLAN interface specifically (with `onlink` support for gateways outside the node's own VLAN subnet), never the public/VPC interface
 - Optional Linode Cloud Firewall creation and optional VLAN east-west `iptables` hardening (blocks new inbound connections on the VLAN interface while allowing established/related traffic)
@@ -56,9 +70,9 @@ VLAN interface detection itself doesn't rely on guessing a name — `get_vlan_in
 
 | Component | What it is | Runs on |
 |---|---|---|
-| `vlan-manager` | DaemonSet; detects missing VLAN/VPC, allocates an IP, writes the job, shuts the node down, and reconfigures routes/firewall/`iptables` once the interface is back | Every node **except** `infra-pool` |
-| `vlan-ip-controller` | Flask REST API; atomic IP allocation/release backed by etcd | Any node (never pinned to `infra-pool`) |
-| `vlan-config-controller` | Leader-elected controller; watches etcd for pending jobs and applies the Linode API config-update | `infra-pool` |
+| `vlan-manager` | DaemonSet; detects missing VLAN/VPC, allocates an IP, writes the job, shuts the node down, and reconfigures routes/firewall/`iptables` once the interface is back | Nodes in pools labeled `app-pool=true` |
+| `vlan-ip-controller` | Flask REST API; atomic IP allocation/release backed by etcd. Refuses to allocate (HTTP 503) if its scan of existing VLAN IPs in the region is incomplete | `infra-pool` (moved to `vlan-ready` nodes by `post-migration-consolidate.sh`) |
+| `vlan-config-controller` | Leader-elected controller; watches etcd for pending jobs and applies the interface change through the Linode API (either interface model) | `infra-pool` |
 | `etcd` | Source of truth for job queue, IP allocation state, and the controller's leader lock | `infra-pool` |
 | CoreDNS | Cluster DNS (manually pinned to `infra-pool` — it's an LKE-managed add-on, not part of this repo's manifests) | `infra-pool` |
 | Kyverno + `linode-lke-vlan-gating` policy | Mutates app pods to require `vlan-ready=true` and tolerate the permanent taint below; installed automatically, gated by `ENABLE_KYVERNO` | `infra-pool` (pinned post-install) |
@@ -131,8 +145,8 @@ The orchestration script applies both files as-is and will refuse to run if eith
 
 **5. Run the orchestration script from inside `manifests/`** (it resolves scripts and applies YAML relative to its own location; you should already be in this directory from step 4):
 ```bash
-chmod +x 00-Orchestration-Script.sh
-./00-Orchestration-Script.sh
+chmod +x 00-Orchestration-script.sh
+./00-Orchestration-script.sh
 ```
 
 **6. Monitor the rollout:**

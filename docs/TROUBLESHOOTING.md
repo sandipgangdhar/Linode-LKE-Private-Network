@@ -97,7 +97,7 @@ kubectl logs -f daemonset/vlan-manager -n kube-system
 - Routes not pushed successfully.
 - `/allocate` calls to `vlan-ip-controller` failing (see entries 5 and 6 below) — the DaemonSet's retry loop only allows 5 attempts, so a slow or erroring controller surfaces here as `"IP allocation failed after 5 attempts"`.
 
-**Resolution:** re-run `00-Orchestration-Script.sh` and monitor logs; if the underlying cause is `vlan-ip-controller` itself, fix that first (entries 3/5/6) and the DaemonSet will recover on its own on the next retry.
+**Resolution:** re-run `00-Orchestration-script.sh` and monitor logs; if the underlying cause is `vlan-ip-controller` itself, fix that first (entries 3/5/6) and the DaemonSet will recover on its own on the next retry.
 
 ---
 
@@ -243,7 +243,7 @@ The `failed` IP allocation isn't stuck forever either — since a failed job sto
 
 ## 13. Kyverno's own pods stuck `Pending` after install
 
-**Symptom:** right after `install_kyverno()` runs (Step 7 of `00-Orchestration-Script.sh`), `kubectl get pods -n kyverno` shows all 4 Deployments (`kyverno-admission-controller`, `kyverno-background-controller`, `kyverno-cleanup-controller`, `kyverno-reports-controller`) stuck `0/1 Pending`, and the script itself hangs at `Waiting for deployment "kyverno-admission-controller" rollout to finish: 0 of 1 updated replicas are available...`.
+**Symptom:** right after `install_kyverno()` runs (Step 7 of `00-Orchestration-script.sh`), `kubectl get pods -n kyverno` shows all 4 Deployments (`kyverno-admission-controller`, `kyverno-background-controller`, `kyverno-cleanup-controller`, `kyverno-reports-controller`) stuck `0/1 Pending`, and the script itself hangs at `Waiting for deployment "kyverno-admission-controller" rollout to finish: 0 of 1 updated replicas are available...`.
 
 **Diagnosis:**
 ```bash
@@ -253,7 +253,7 @@ Look for `Node-Selectors: kubernetes.io/os=linux` and `Tolerations: <none>` in t
 
 **Cause:** Kyverno's upstream install manifest ships with zero tolerations and no `nodeSelector` — it assumes it can schedule anywhere. On this project's clusters, both node pools carry a custom taint (`infra-pool` on `infra-pool`, the permanent `vlan-not-ready` on the app pool), so with no patch, Kyverno has no node anywhere in the cluster it's allowed to land on.
 
-**Resolution — fixed as of the current `00-Orchestration-Script.sh`:** `install_kyverno()` now patches all 4 Kyverno Deployments immediately after install, pinning them to `infra-pool` (`nodeSelector: infra-pool: "true"` plus a toleration for that taint) — the same place etcd/`vlan-config-controller`/CoreDNS already run. If you installed Kyverno manually outside the script (or are running an older version of it), apply the same patch by hand:
+**Resolution — fixed as of the current `00-Orchestration-script.sh`:** `install_kyverno()` now patches all 4 Kyverno Deployments immediately after install, pinning them to `infra-pool` (`nodeSelector: infra-pool: "true"` plus a toleration for that taint) — the same place etcd/`vlan-config-controller`/CoreDNS already run. If you installed Kyverno manually outside the script (or are running an older version of it), apply the same patch by hand:
 ```bash
 for d in kyverno-admission-controller kyverno-background-controller kyverno-cleanup-controller kyverno-reports-controller; do
   kubectl patch deployment "$d" -n kyverno --type strategic -p '{
@@ -325,7 +325,7 @@ If this prints `{"name":"ETCD_ENDPOINTS"}` with no `"value"` field at all, this 
 
 **Cause (fixed as of the current `00-Orchestration-script.sh`):** Step 10 (deploying `11-vlan-ip-reconciler-cronjob.yaml`) called `envsubst '${ETCD_ENDPOINTS}'` without first exporting `ETCD_ENDPOINTS` itself. Every other `envsubst '${ETCD_ENDPOINTS}'` call site in the script is wrapped in its own function that exports the variable right before use and `unset`s it right after (see e.g. `apply_vlan_config_controller()`). Step 10 had no such wrapper - it silently relied on whichever step ran immediately before it having left `ETCD_ENDPOINTS` set, but the immediately-preceding step (`Create_vlan_manager_daemonset`) always `unset`s it right after its own use. The result: `envsubst` substituted an empty string, and the deployed CronJob's `ETCD_ENDPOINTS` env var ended up with no value at all. Confirmed live against a real cluster: both the CronJob's own scheduled run *and* the manual-trigger command this same README documents (`kubectl create job --from=cronjob/vlan-ip-reconciler ...`) failed identically, immediately, every time.
 
-**Resolution — fixed:** Step 10 now exports `ETCD_ENDPOINTS` itself (based on node count, same pattern as every other step) immediately before its own `envsubst` call, and `unset`s it after. If you deployed with an older script version, re-run `00-Orchestration-Script.sh` (idempotent), or fix the live CronJob directly:
+**Resolution — fixed:** Step 10 now exports `ETCD_ENDPOINTS` itself (based on node count, same pattern as every other step) immediately before its own `envsubst` call, and `unset`s it after. If you deployed with an older script version, re-run `00-Orchestration-script.sh` (idempotent), or fix the live CronJob directly:
 ```bash
 export ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379"  # or the 1-endpoint form on a <3-node cluster
 cd manifests
@@ -454,7 +454,7 @@ kubectl patch deployment konnectivity-agent-autoscaler -n kube-system --type mer
 
 ---
 
-## 25. `00-Orchestration-Script.sh` fails applying the Kyverno VLAN gating policy with `failed calling webhook "validate-policy.kyverno.svc": ... dial tcp ...:443: i/o timeout`
+## 25. `00-Orchestration-script.sh` fails applying the Kyverno VLAN gating policy with `failed calling webhook "validate-policy.kyverno.svc": ... dial tcp ...:443: i/o timeout`
 
 **Symptom:** every Kyverno Deployment (`kyverno-admission-controller`, `kyverno-cleanup-controller`,
 `kyverno-reports-controller`, etc.) reports `successfully rolled out`, Kyverno's CRDs are confirmed
@@ -495,10 +495,112 @@ best-effort check, not a guarantee) before dispatching to either policy-apply fu
 `install_kyverno()`.
 
 **If you're on an older checkout and hit this:** it's very likely transient - just re-run
-`./00-Orchestration-Script.sh` again. If it fails the same way repeatedly, check
+`./00-Orchestration-script.sh` again. If it fails the same way repeatedly, check
 `kubectl get endpoints kyverno-svc -n kyverno` (empty `subsets` means the Service genuinely has no
 ready backend yet - wait and retry) and `kubectl get pods -n kyverno` for a Kyverno pod stuck
 `CrashLoopBackOff`/`Pending` rather than assuming this is the same transient race.
+
+---
+
+## 26. A `/vlan-config/<linode_id>` job is `failed` with `interface change failed (instance booted on previous interfaces)` or `boot failed - instance offline`
+
+**Symptom:** the node never reaches `vlan-ready=true`; the job in etcd (see `docs/ETCD-VLAN-CONFIG-DEBUG.md`) has `status: "failed"` and one of these `failure_reason` values.
+
+**Cause:** `vlan-config-controller` checks the result of every Linode API call it makes while the node is powered off. (Older versions ignored the result of `config-update`/`boot` and marked the job `completed` either way.)
+- `interface change failed ...`: the interface change was rejected, or it reported success but the change is not on the node afterwards (`verification failed: ...` - every change is re-read from the raw Linode API, for configuration profiles as well as Linode Interfaces), e.g. `interface-add (vlan) failed: ...`, a node that already has 3 Linode Interfaces, or a VLAN on the same label with a different address. The controller **still booted the node** on its previous interfaces, so the node is back but has no VLAN. The rest of the reason is the Linode API's own message.
+- `boot failed - instance offline`: every boot attempt (`BOOT_RETRIES`, default 5) failed. **The node is powered off.** Boot it yourself: `linode-cli linodes boot <linode_id>`.
+
+**Fix:** fix the cause shown in the reason, then restart that node's `vlan-manager` pod (`kubectl delete pod -n kube-system <vlan-manager pod on that node>`). It writes a new job if the VLAN is still missing.
+
+---
+
+## 27. The controller logs `Found a stale 'processing' job ... Recovering`
+
+**Symptom:** a `vlan-config-controller` log line like the above, usually after a controller pod was killed or rescheduled.
+
+**Cause:** a job was left in `processing` because the replica working on it died mid-job. Before this was handled, such a node could stay powered off forever, because the controller only picked up `pending` jobs. A `processing` job older than `STALE_PROCESSING_SECONDS` (default `2 x JOB_WAIT_TIMEOUT_SECONDS + 300`) is now recovered:
+- node offline: the change is applied again (idempotent: an interface already present is skipped) and the node is booted;
+- node running: the job is marked `failed` (`failure_code: offline_timeout`) and the node is not touched. `vlan-manager` on that node re-checks and resubmits if the VLAN is still missing. If the node powers off shortly afterwards anyway (see #31), the job is resumed instead of leaving the node off.
+
+Jobs written by older versions have no `processing_at` field and are never recovered automatically (their age is unknown).
+
+**Action:** none needed; this entry is informational.
+
+---
+
+## 28. `vlan-ip-reconciler` logs `Linode VLAN-attachment scan failed or was incomplete` or `Linode reports zero VLAN attachments ... Refusing to treat any of them as orphaned`
+
+**Cause:** these are safety stops. The reconciler releases an IP only when Linode does not show it attached anywhere, so a scan that missed attachments would release IPs that are in use, and those could then be handed to a second node (a duplicate IP). It now:
+- reads both interface models (configuration profiles and Linode Interfaces) and every page of the instance list;
+- stops without changing anything if any Linode API call fails;
+- stops without changing anything if Linode shows zero VLAN attachments in the region while etcd tracks allocated IPs.
+
+**Action:** a one-off scan failure fixes itself on the next run (every 15 minutes). If it keeps happening, check the Linode token's scopes (Linodes read access is required) and the CronJob's logs. If every node really was deleted, release the IPs by hand with `vlan-ip-controller`'s `/release` endpoint.
+
+---
+
+## 29. `vlan-manager` logs `VLAN IP ... is on no OS interface. NOT rebooting automatically`, or requests a single reboot
+
+**Cause:** Linode shows a VLAN interface on the node, but no OS interface carries its address. `vlan-manager` no longer guesses an interface name (`eth1`/`eth2`), because the name is used to flush IPv6 state, add routes and install `iptables` rules. It acts as follows:
+- a pending/processing job exists: wait for the controller;
+- the node is already `vlan-ready=true` (workloads may be running): do nothing automatically and log an ERROR;
+- the node is not ready yet (no app pods can be on it): request one Linode reboot, at most once per `VLAN_RECONCILE_REBOOT_MIN_INTERVAL` seconds (default 1800), recorded in the node annotation `lke-private-network.linode.com/vlan-reconcile-reboot-at`.
+
+**Fix:** check the node's interfaces (`kubectl debug node/<node> -it --image=busybox -- ip -o -4 addr`) against the Linode API (`linode-cli linodes interfaces-list <id>` or `config-view`). A reboot that doesn't fix it usually means the guest's network configuration is broken.
+
+---
+
+## 30. `vlan-ip-controller` `/allocate` returns `503 Linode VLAN-IP scan incomplete, retry later`
+
+**Cause:** before allocating, `vlan-ip-controller` scans every Linode in the region for VLAN IPs already in use (both interface models), so it never hands out an address that is attached to an instance its etcd doesn't know about (another cluster on the same VLAN, a NAT gateway, a manually attached instance). If any part of that scan fails, it refuses to allocate rather than allocate from partial data. `03-script-ip-allocate.sh` retries.
+
+**Action:** transient Linode API errors resolve themselves. If it persists, check the token in `vlan-manager-secrets` and the `vlan-ip-controller` logs.
+
+---
+
+## 31. A job is `failed` with `timeout waiting for offline`, or the controller logs `Found an offline-timeout job ... whose instance is now offline - recovering`
+
+**Cause:** the controller waited `JOB_WAIT_TIMEOUT_SECONDS` (default 300) for `vlan-manager` to power the node off, gave up, and made no change (`failure_code: offline_timeout`). Usually `serialized_shutdown` on a critical node (etcd/CoreDNS/controller host) was still waiting for its reboot lock or etcd quorum. Previously, if that shutdown then went through, the node stayed **powered off with nothing to boot it**. Now, if the instance is seen offline within `OFFLINE_TIMEOUT_RECOVERY_SECONDS` (default = `STALE_PROCESSING_SECONDS`) of the failure, the controller applies the job (idempotently) and boots the node. The Linode API is checked at most once per `OFFLINE_TIMEOUT_CHECK_INTERVAL` (default 30s) per job.
+
+**Note:** inside that window, a node in this state that someone powers off by hand is booted back, with its pending interface change applied.
+
+**Action:** none if the recovery log line appears. If the node is running and the job stays failed, `vlan-manager` resubmits on its next run.
+
+---
+
+## 32. `vlan-manager` logs `The controller is waiting for Linode ... to power off, but it is still running` or `The controller is processing a job ... waiting for it to finish`
+
+**Cause:** the controller marks a job `processing` the moment it picks it up, before the node is offline, with `phase: "awaiting_offline"`; it sets `phase: "applying"` once the node is offline. If `vlan-manager` restarts between writing the job and powering off:
+- `pending`, or `processing` + `awaiting_offline`: it finishes that cycle with the **existing** job (requests the shutdown unless the node is already `shutting_down`/`offline`). It never allocates a second IP or writes a second job.
+- `processing` + any other phase (or none, for a job claimed by an older controller): it waits in place, polling every `IN_FLIGHT_POLL_SECONDS` (15) for up to `IN_FLIGHT_WAIT_SECONDS` (900), then exits so the pod restarts.
+
+An earlier version treated every `processing` job as "wait". That deadlocked: nothing powered the node off, the job timed out, and the container crash-looped (seen live on LKE Standard).
+
+**Action:** none; this entry is informational.
+
+---
+
+## 33. `vlan-ip-reconciler` logs `Duplicate VLAN IP: <ip> on VLAN <label> (linodes <a>,<b>)`
+
+**Cause:** two Linodes on the same VLAN were given the same address. The usual cause is **two clusters sharing one VLAN with overlapping `SUBNET` ranges, onboarding nodes at the same time.** Each cluster's `vlan-ip-controller` keeps its allocations in its own etcd. Its view of other clusters comes only from the Linode API, and an IP appears there only once its interface is attached, 1-3 minutes after allocation. Inside that window both clusters can pick the same free address. Found live: two LKE Standard clusters deployed together on one VLAN with the same `SUBNET` got the same three IPs. Deploying one cluster after the other narrows the window but does not close it; later scale-ups or node recycles can still race.
+
+**Action:**
+1. **Prevent it:** give every cluster on a shared VLAN a **disjoint** `SUBNET` (its allocation pool), and set `VLAN_CIDR` to the VLAN's full range on all of them so every node still gets the full prefix. Example for two clusters on `10.74.0.0/24`: cluster A `SUBNET: "10.74.0.0/25"`, cluster B `SUBNET: "10.74.0.128/25"`, both `VLAN_CIDR: "10.74.0.0/24"`. Verified live: with this split, a 3 -> 6 scale-up on one cluster and a full pool recycle on the other at the same time produced no duplicates.
+2. **Fix an existing duplicate:** set the disjoint `SUBNET`/`VLAN_CIDR` above (ConfigMap, then `kubectl rollout restart deploy/vlan-ip-controller -n kube-system`), then recycle the affected nodes of one cluster (`linode-cli lke node-recycle <cluster> <node>`). The replacement nodes are allocated from the new pool, and the reconciler releases the old addresses after its confirmation window.
+
+The reconciler only reports duplicates; it never changes or releases a duplicated address.
+
+---
+
+## 34. The controller logs `Shutting down: handed job ... back to pending (nothing applied yet) for the other replica.`
+
+**Cause:** a `vlan-config-controller` pod was stopped (rollout, eviction, `kubectl delete`) while it held a job that had not reached the node yet (`phase: "awaiting_offline"`). It returns that job to `pending`, and the other replica picks it up within seconds. Jobs already in `phase: "applying"` are left as they are and recovered by the stale-job path (#27).
+
+Before this, the job stayed `processing` until `STALE_PROCESSING_SECONDS` (15 min by default) while vlan-manager had already powered the node off. Measured live: 15 min offline with the old behavior, about 45 s with hand-back. The controller container now `exec`s its script so it actually receives SIGTERM (bash as PID 1 ignores it, so the old cleanup trap never ran). **This needs the updated `10-vlan-config-controller.yaml` applied, not only the updated scripts.**
+
+Related: the controller now starts newly written jobs while earlier ones are still running (up to `MAX_CONCURRENT_JOBS`). It used to wait for a whole batch to finish before polling again, so during a staggered scale-up the 2nd/3rd node of a pool sat powered off with a `pending` job for minutes.
+
+**Action:** none; this entry is informational.
 
 ---
 
