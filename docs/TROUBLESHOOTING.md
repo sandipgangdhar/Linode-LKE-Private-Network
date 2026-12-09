@@ -300,15 +300,27 @@ Look for `0/N nodes are available: N node(s) had untolerated taint {infra-pool: 
 
 **Resolution — fixed:** `auto_pin_lke_system_components()` in `00-Orchestration-script.sh` now pins all of these (whichever actually exist on this cluster type - each is checked defensively, not cluster-type-branched) to `infra-pool`, the same nodeSelector+toleration pattern as `auto_pin_coredns()`/Kyverno, called automatically right after `ensure_infra_pool()` succeeds on every deploy. If you're on an older version of this script or patched a cluster manually before this fix existed, apply the same pattern by hand:
 ```bash
-PATCH='{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
-for d in cilium-operator calico-kube-controllers calico-typha-autoscaler coredns-autoscaler konnectivity-agent konnectivity-autoscaler; do
-  kubectl get deployment "$d" -n kube-system &>/dev/null && kubectl patch deployment "$d" -n kube-system --type merge -p "$PATCH"
+# Pins a workload to infra-pool, KEEPING the tolerations it already has
+# (a merge patch replaces the whole tolerations list - see TROUBLESHOOTING #15).
+pin_infra() {  # usage: pin_infra <kind> <name> [namespace]
+  local ns="${3:-kube-system}" t='{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}'
+  kubectl -n "$ns" patch "$1" "$2" --type merge -p "$(kubectl -n "$ns" get "$1" "$2" -o json | jq -c --argjson t "$t" \
+    '{spec:{template:{spec:{nodeSelector:{"infra-pool":"true"},tolerations:(((.spec.template.spec.tolerations // []) - [$t]) + [$t])}}}}')"
+}
+for d in cilium-operator calico-kube-controllers calico-typha-autoscaler coredns-autoscaler konnectivity-agent konnectivity-autoscaler konnectivity-agent-autoscaler; do
+  kubectl get deployment "$d" -n kube-system &>/dev/null && pin_infra deployment "$d"
 done
 kubectl get statefulset csi-linode-controller -n kube-system &>/dev/null && {
-  kubectl patch statefulset csi-linode-controller -n kube-system --type merge -p "$PATCH"
+  pin_infra statefulset csi-linode-controller
   kubectl delete pod -n kube-system -l app=csi-linode-controller  # StatefulSets don't recreate an already-Pending pod on template change alone
 }
 ```
+**Every node stays `NotReady` on LKE Enterprise even though `cilium-operator` is pinned** (`cni plugin not initialized`; the `cilium-operator` pod is `Pending` with `node(s) had untolerated taint {node.kubernetes.io/not-ready}`): it was pinned by v1.0.3 or earlier, or by hand with a patch that set `tolerations` to only the infra-pool entry. A merge patch replaces the whole list, so `cilium-operator` lost the `not-ready` toleration it ships with and cannot schedule onto nodes that are NotReady because it isn't running. Found live on a fresh LKE-E cluster whose app pool was tainted from the start (the orchestration script then also waited out CoreDNS's 5-minute rollout timeout first). Fixed in v1.0.4 (the pin keeps existing tolerations, and `cilium-operator` always gets the ones LKE ships it with; a re-run repairs it). To repair by hand:
+```bash
+kubectl -n kube-system patch deployment cilium-operator --type json -p '[{"op":"add","path":"/spec/template/spec/tolerations/-","value":{"key":"node.kubernetes.io/not-ready","operator":"Exists"}},{"op":"add","path":"/spec/template/spec/tolerations/-","value":{"key":"node.cilium.io/agent-not-ready","operator":"Exists"}},{"op":"add","path":"/spec/template/spec/tolerations/-","value":{"key":"node.cloudprovider.kubernetes.io/uninitialized","operator":"Exists"}}]'
+```
+Nodes turn Ready within about a minute (verified live).
+
 This same set also needs moving *off* `infra-pool` during migration - `post-migration-consolidate.sh`'s Step 5 now does this automatically; see [Migration: Retiring infra-pool](DEPLOYMENT.md#migration-retiring-infra-pool).
 
 ---
@@ -434,8 +446,7 @@ kubectl get pods -n kube-system -l app=vlan-ip-controller --field-selector=statu
 
 **If you already have this stuck:** patch it directly with the same shape the automation would have applied (adjust `infra-pool`/`vlan-ready` depending on whether this cluster has been through `post-migration-consolidate.sh` yet):
 ```bash
-kubectl patch deployment konnectivity-agent-autoscaler -n kube-system --type merge -p \
-  '{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
+pin_infra deployment konnectivity-agent-autoscaler   # pin_infra: see #15 above
 ```
 
 **Related gotcha found in the same live test:** `post-migration-consolidate.sh`'s Step 0 has an interactive `read -r -p "Continue anyway? [y/N]"` prompt for the case where fewer than 3 app-pool nodes are `vlan-ready=true` yet. Run non-interactively (e.g. backgrounded, or piped through `tee` with no TTY attached) with too few ready nodes, the script stops there silently - **and if you piped its output through `tee`, the reported exit code of the whole pipeline reflects `tee` (which always succeeds), not the script**, masking the fact that nothing actually ran. Always check the *log content* for `=== Consolidation complete. ===`, not just the reported exit code, when running this script non-interactively. Scale app-pool to at least 3 `vlan-ready=true` nodes first to avoid the prompt entirely - this is also a real functional requirement (etcd's pod anti-affinity needs 3 distinct nodes), not just a way to dodge the prompt.
@@ -601,6 +612,50 @@ Before this, the job stayed `processing` until `STALE_PROCESSING_SECONDS` (15 mi
 Related: the controller now starts newly written jobs while earlier ones are still running (up to `MAX_CONCURRENT_JOBS`). It used to wait for a whole batch to finish before polling again, so during a staggered scale-up the 2nd/3rd node of a pool sat powered off with a `pending` job for minutes.
 
 **Action:** none; this entry is informational.
+
+---
+
+## 35. The controller logs `Job /vlan-config/<id> is 'processing' with no processing_at (claimed by a controller older than v1.0.3 ...)`
+
+**Cause:** the job was claimed by a `vlan-config-controller` from before v1.0.3, and that controller was replaced (usually by the upgrade itself) before it finished. Older controllers did not record when they claimed a job, so nothing could ever recover it: vlan-manager on that node waits on a `processing` job, and if the old controller had already seen the node power off, the node stayed powered off. Found live upgrading v1.0.2 to a newer release during a scale-up (both an LKE Standard and an LKE Enterprise cluster).
+
+The controller now records the current time on such a job. If nothing finishes it within `STALE_PROCESSING_SECONDS` (15 min by default), the normal stale-job recovery takes over: a powered-off node gets its interface change and is booted, a running node's job is marked `failed` and vlan-manager re-checks the node (never powered off by the controller). The wait is longer than an old controller could still be working on the job, so the two never act on it at the same time.
+
+**Action:** none; the affected node finishes onboarding about 15 minutes later. To avoid the delay, upgrade when no node is mid-onboarding (see [Upgrading to a new release](DAY2-OPERATIONS.md#upgrading-to-a-new-release)).
+
+---
+
+## 36. vlan-manager logs `Node ... still has the node.cluster.x-k8s.io/uninitialized taint ... waiting before any shutdown`, or an LKE Enterprise node keeps that taint forever
+
+**Cause:** LKE Enterprise provisions nodes through Cluster API. A new node registers with the taint `node.cluster.x-k8s.io/uninitialized`, which Cluster API removes once it has linked the node to its Machine, normally within seconds. If the node is powered off before that link exists, Cluster API never completes it. Found live during an autoscaler scale-up of 6 nodes: 2 nodes shut down about 2 minutes after registering, still unlinked, kept the taint permanently. No workload could schedule there, LKE's pool listed them `not_ready` with no instance, and the cluster autoscaler counted them unregistered.
+
+vlan-manager now waits for that taint to disappear before any step that powers the node off (it checks only nodes that are not yet `vlan-ready`; LKE Standard nodes never carry the taint). The INFO line at the start of the wait is normal. A WARN every 10 minutes means Cluster API is not finishing the node on its own.
+
+**Action:**
+- INFO only: none.
+- A node stuck with the taint for a long time (with or without the WARN): it will not recover by itself. Recycle it through LKE: `LINODE_CLI_API_VERSION=v4beta linode-cli lke node-recycle <cluster-id> <node-id>`. Verified live: this removes the node object, its LKE record and its Linode instance, and the pool brings up a fresh node. (`lke node-delete` returned HTTP 500 for such a node in testing.) `vlan-ip-reconciler` releases the old node's VLAN IP afterwards.
+
+---
+
+## 37. IP_ALLOCATOR=ipam: new nodes do not get a VLAN IP (vlan-ip-controller logs `IPAM ...`)
+
+`vlan-ip-controller` logs one line per claim. Map the message to the cause:
+
+| Log / HTTP | Cause | Action |
+|---|---|---|
+| `IP_ALLOCATOR=ipam but these are not set: ...` (500) | Missing `IPAM_URL`, `IPAM_API_TOKEN`, `LKE_CLUSTER_ID` or the network label | Fill the ConfigMap / `00-vlan-manager-ipam-secret.yaml`, re-run the orchestration script. |
+| `IPAM unreachable` (503, retried) | No network path or IPAM down | From a `vlan-ip-controller` pod: `curl -s $IPAM_URL/api/me -H "Authorization: Bearer $IPAM_API_TOKEN"`. Check the IPAM instance is in the cluster's VPC, its firewalls allow the port from the cluster's subnet, and - if the cluster is in a different subnet - that the IPAM host routes that subnet via its VPC gateway (`ip route get <node VPC IP>` on the IPAM host must not say `dev eth0`; see DEPLOYMENT "Using an external VLAN IPAM"). New nodes wait meanwhile; none is powered off. |
+| `IPAM rejected the token` (500) | Wrong token or a role below operator | Create an `operator` user in the IPAM, update the Secret file, re-run the script. |
+| `... is not registered in IPAM` (500) | No IPAM network with that label in that region | Register it (label = `VLAN_LABEL` or `IPAM_NETWORK_LABEL`). |
+| `IPAM requires approval` (503) | The network has approvals on, or the token is a requester | Turn approvals off for the network / use an operator token. |
+| `IPAM refused the claim (HTTP 409)` | Network full, or that Linode already holds a different IP in it | Check the network in the IPAM UI; free stale addresses there. |
+| `needs the requesting node's linode_id` (400) | A vlan-manager pod still running pre-IPAM scripts | Re-run the orchestration script (it restarts vlan-manager when scripts changed). |
+
+**Deleted nodes' IPs are not freed.** The IPAM frees them from Linode delete events within about 5-10 minutes, and `vlan-ip-reconciler` releases this cluster's claims whose Linode is gone after about 15-30 minutes (`docs/DEPLOYMENT.md`, "How IPs are released"). If addresses of deleted Linodes pile up:
+
+- Reconciler log (`kubectl logs -n kube-system job/<latest vlan-ip-reconciler job>`): the line `IPAM release backstop: {...}` lists `candidates` (waiting for their second sighting), `unknown` (Linode answered something other than 200/404 - check the Linode token in `vlan-manager-secrets`), `release_failed` (the IPAM refused - check the operator token) and `capped` (more than `MAX_AUTO_RELEASE_PER_RUN` at once: nothing released on purpose; investigate, then raise the cap for one run if they are really gone).
+- IPAM side: `journalctl -u vlan-ipam-events` shows `N relevant event(s), M still running` per poll. Builds without the release-on-delete fix never free LKE deletions (their events are still "scheduled" when first seen); upgrade the IPAM. Addresses imported before the switch (no `lke-<cluster>-` key) are freed only by the IPAM.
+- `IPAM_RELEASE_ON_DELETE=0` in the IPAM, or sticky IPs, keep addresses on purpose.
 
 ---
 

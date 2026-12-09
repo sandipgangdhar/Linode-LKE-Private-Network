@@ -308,6 +308,27 @@ done < <(printf '%s\n' "$SCAN_OUT" | cut -f1 | sort -u)
 log INFO "Linode reports ${#LINODE_REAL_IPS[@]} real VLAN attachment(s) in $REGION."
 report_duplicate_vlan_ips "$SCAN_OUT"
 
+# IP_ALLOCATOR=ipam: the external IPAM owns allocation and normally frees a node's
+# claim itself when Linode reports the node's deletion. Nothing in etcd to reconcile
+# here; instead ask vlan-ip-controller for its release backstop: claims made by THIS
+# cluster whose Linode is definitely gone (404) on two runs >= MIN_CONFIRM_AGE_SECONDS
+# apart are released in the IPAM, capped at MAX_AUTO_RELEASE_PER_RUN.
+if [[ "${IP_ALLOCATOR:-etcd}" == "ipam" ]]; then
+  log INFO "IP_ALLOCATOR=ipam: asking vlan-ip-controller to release claims of this cluster's deleted Linodes (backstop for the IPAM's own release)."
+  RESP="$(curl -sS --max-time 600 -w $'\n%{http_code}' -X POST "$VLAN_IP_API/api/v1/ipam/reconcile" \
+    -H "Content-Type: application/json" \
+    -d "{\"min_confirm_age_seconds\": ${MIN_CONFIRM_AGE_SECONDS}, \"max_release\": ${MAX_AUTO_RELEASE_PER_RUN}}" 2>&1)" || true
+  CODE="${RESP##*$'\n'}"
+  BODY="${RESP%$'\n'*}"
+  if [[ "$CODE" != "200" ]]; then
+    log ERROR "IPAM release backstop failed (HTTP ${CODE:-none}): $BODY"
+    exit 1
+  fi
+  log INFO "IPAM release backstop: $(echo "$BODY" | jq -c '{claims, present, unknown: (.unknown|length), candidates: [.candidates[]? | "\(.address) \(.age)s"], released: [.released[]?.address], release_failed, capped}' 2>/dev/null || echo "$BODY")"
+  log INFO "Reconciliation pass complete."
+  exit 0
+fi
+
 # ------------------------------------------------------------
 # 3) IPs tied to an in-flight (pending/processing) job right now - never
 #    treated as orphaned, regardless of what the Linode scan shows.

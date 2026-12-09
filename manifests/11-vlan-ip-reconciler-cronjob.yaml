@@ -65,6 +65,19 @@ spec:
                         operator: In
                         values:
                           - "true"
+              # Prefer (not require: nothing is vlan-ready on a fresh
+              # cluster) nodes that finished onboarding. Seen in testing: a run
+              # scheduled onto a node created minutes earlier, which vlan-manager
+              # then powered off for its VLAN attach - the run failed (safely,
+              # no changes) and had to wait for the next schedule.
+              preferredDuringSchedulingIgnoredDuringExecution:
+                - weight: 100
+                  preference:
+                    matchExpressions:
+                      - key: vlan-ready
+                        operator: In
+                        values:
+                          - "true"
           serviceAccountName: vlan-manager-sa
           restartPolicy: Never
           containers:
@@ -97,6 +110,12 @@ spec:
                     configMapKeyRef:
                       name: vlan-manager-config
                       key: VLAN_GATEWAY_IP
+                      optional: true
+                - name: IP_ALLOCATOR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: vlan-manager-config
+                      key: IP_ALLOCATOR
                       optional: true
                 - name: LINODE_API_KEY
                   valueFrom:

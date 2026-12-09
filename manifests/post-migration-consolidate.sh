@@ -342,12 +342,20 @@ LKE_SYSTEM_PATCH='{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":null
 # cluster type ("konnectivity-autoscaler" on Enterprise, "konnectivity-
 # agent-autoscaler" on Standard). See the matching comment in
 # 00-Orchestration-script.sh's LKE_SYSTEM_DEPLOYMENTS_NEEDING_PIN.
-for LKE_SYSTEM_DEPLOY in cilium-operator calico-kube-controllers calico-typha-autoscaler coredns-autoscaler konnectivity-agent konnectivity-autoscaler konnectivity-agent-autoscaler; do
+for LKE_SYSTEM_DEPLOY in cilium-operator cilium-operator-autoscaler calico-kube-controllers calico-typha-autoscaler coredns-autoscaler konnectivity-agent konnectivity-autoscaler konnectivity-agent-autoscaler; do
   if ! kubectl get deployment "$LKE_SYSTEM_DEPLOY" -n kube-system &>/dev/null; then
     continue
   fi
   echo "  Patching $LKE_SYSTEM_DEPLOY..."
-  kubectl patch deployment "$LKE_SYSTEM_DEPLOY" -n kube-system --type merge -p "$LKE_SYSTEM_PATCH"
+  THIS_PATCH="$LKE_SYSTEM_PATCH"
+  if [[ "$LKE_SYSTEM_DEPLOY" == "cilium-operator" ]]; then
+    # A merge patch replaces the whole tolerations list. cilium-operator must
+    # keep the tolerations LKE ships it with, or it can't schedule onto a
+    # NotReady node - and nodes are NotReady until it runs (see
+    # infra_pin_patch() in 00-Orchestration-script.sh).
+    THIS_PATCH="$(jq -c '.spec.template.spec.tolerations += [{"key":"node.kubernetes.io/not-ready","operator":"Exists"},{"key":"node.cilium.io/agent-not-ready","operator":"Exists"},{"key":"node.cloudprovider.kubernetes.io/uninitialized","operator":"Exists"}]' <<<"$LKE_SYSTEM_PATCH")"
+  fi
+  kubectl patch deployment "$LKE_SYSTEM_DEPLOY" -n kube-system --type merge -p "$THIS_PATCH"
   kubectl rollout status deployment/"$LKE_SYSTEM_DEPLOY" -n kube-system --timeout=180s
 
   LKE_SYSTEM_SELECTOR=$(kubectl get deployment "$LKE_SYSTEM_DEPLOY" -n kube-system -o json | \

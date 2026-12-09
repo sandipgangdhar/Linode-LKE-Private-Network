@@ -89,6 +89,15 @@
 # 33. VLAN_GATEWAY_IP    - Optional. The VLAN address of your gateway (NAT/VPN instance), if it
 #                          is NOT the first usable host of SUBNET. It is reserved so it is never
 #                          handed to a node. Unset = the first usable host is reserved (default).
+# 34. IP_ALLOCATOR       - Optional. "etcd" (default) or "ipam". "ipam" = VLAN IPs are claimed
+#                          from an external VLAN IPAM (one per Linode account, shared by every
+#                          cluster on the VLAN) instead of chosen by vlan-ip-controller. See
+#                          docs/DEPLOYMENT.md#using-an-external-vlan-ipam.
+# 35. IPAM_URL           - Required with IP_ALLOCATOR=ipam. e.g. http://10.0.0.19:8080, reached
+#                          over the cluster's VPC. Token: 00-vlan-manager-ipam-secret.yaml.
+# 36. IPAM_NETWORK_LABEL - Optional. Network label registered in the IPAM (default VLAN_LABEL).
+# 37. IPAM_ACCOUNT       - Optional. IPAM account name, if the IPAM serves several accounts.
+# 38. IPAM_TIMEOUT_SECONDS - Optional. Per-claim timeout (default 90).
 #
 # Logging (applies to all six components - vlan-manager, vlan-ip-controller,
 # vlan-ip-initializer, vlan-config-controller, vlan-ip-reconciler; etcd has
@@ -341,6 +350,16 @@ data:
   # first usable host of SUBNET. Reserved by vlan-ip-controller, the initializer and
   # the reconciler so no node is ever given it. Unset = first usable host reserved.
   # VLAN_GATEWAY_IP: "10.95.255.254"
+
+  # Optional: claim VLAN IPs from an external VLAN IPAM instead (see
+  # docs/DEPLOYMENT.md#using-an-external-vlan-ipam). Needs IPAM_URL plus an
+  # operator-role token in 00-vlan-manager-ipam-secret.yaml. With "ipam", SUBNET is
+  # no longer the allocation pool (the IPAM's network is). IPs of deleted nodes are
+  # freed by the IPAM (Linode delete events) and, as a backstop, by the reconciler
+  # (this cluster's claims whose Linode is gone, confirmed on two runs).
+  # IP_ALLOCATOR: "ipam"
+  # IPAM_URL: "http://10.0.0.19:8080"
+  # IPAM_NETWORK_LABEL: ""   # default: VLAN_LABEL
 
   # Linode Region Name
   REGION: "gb-lon"

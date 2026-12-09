@@ -157,6 +157,55 @@ spec:
                   name: vlan-manager-config
                   key: VLAN_CIDR
                   optional: true
+            # External IPAM backend (optional, IP_ALLOCATOR=ipam) - see 06-rest-api.py
+            - name: IP_ALLOCATOR
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: IP_ALLOCATOR
+                  optional: true
+            - name: IPAM_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: IPAM_URL
+                  optional: true
+            - name: IPAM_NETWORK_LABEL
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: IPAM_NETWORK_LABEL
+                  optional: true
+            - name: IPAM_ACCOUNT
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: IPAM_ACCOUNT
+                  optional: true
+            - name: IPAM_TIMEOUT_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: IPAM_TIMEOUT_SECONDS
+                  optional: true
+            - name: LKE_CLUSTER_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: LKE_CLUSTER_ID
+                  optional: true
+            - name: VLAN_LABEL
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: VLAN_LABEL
+                  optional: true
+            - name: IPAM_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: vlan-manager-ipam
+                  key: IPAM_API_TOKEN
+                  optional: true
             - name: CACHE_TTL_SECONDS
               valueFrom:
                 configMapKeyRef:

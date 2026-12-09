@@ -223,19 +223,23 @@ kubectl get deployments -A | grep -i dns
 
 Then patch whichever Deployment actually runs CoreDNS (substitute the real name for `<coredns-deployment-name>`):
 ```bash
-kubectl patch deployment <coredns-deployment-name> -n kube-system --type merge -p \
-  '{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
+# Pins a workload to infra-pool, KEEPING the tolerations it already has
+# (a merge patch replaces the whole tolerations list - see TROUBLESHOOTING #15).
+pin_infra() {  # usage: pin_infra <kind> <name> [namespace]
+  local ns="${3:-kube-system}" t='{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}'
+  kubectl -n "$ns" patch "$1" "$2" --type merge -p "$(kubectl -n "$ns" get "$1" "$2" -o json | jq -c --argjson t "$t" \
+    '{spec:{template:{spec:{nodeSelector:{"infra-pool":"true"},tolerations:(((.spec.template.spec.tolerations // []) - [$t]) + [$t])}}}}')"
+}
+pin_infra deployment <coredns-deployment-name>
 kubectl rollout status deployment/<coredns-deployment-name> -n kube-system
 ```
 For example, on Standard LKE this is usually:
 ```bash
-kubectl patch deployment coredns -n kube-system --type merge -p \
-  '{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
+pin_infra deployment coredns
 ```
 On LKE Enterprise it's typically:
 ```bash
-kubectl patch deployment workload-coredns -n kube-system --type merge -p \
-  '{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
+pin_infra deployment workload-coredns
 ```
 
 **Do this now, not after the rest of the stack is running.** This patch triggers a CoreDNS rolling restart, which causes a brief cluster-wide DNS disruption while it reschedules onto the new pool. If etcd and `vlan-config-controller` are already up and depending on DNS when that happens, the disruption can cascade — e.g. a node's `02-script-vlan-attach.sh` can get a non-committing response from etcd mid-write and (pre-fix) proceed to shut the node down with no job ever durably recorded, stranding it offline. Getting this restart out of the way before anything else depends on DNS avoids that entirely.
@@ -513,6 +517,52 @@ kubectl logs -f -n kube-system job/vlan-ip-reconciler-manual-<the-timestamp-you-
 **Related autoscaler protection:** `scripts/02-script-vlan-attach.sh` now annotates a node `cluster-autoscaler.kubernetes.io/scale-down-disabled=true` as soon as it starts running (before it's even determined whether VLAN is attached yet), and clears the annotation once the node reaches `vlan-ready=true`. This closes a related gap: cluster-autoscaler's idle-node detection has no way to know that a node with zero workload pods is mid-onboarding rather than genuinely idle (the `vlan-not-ready` taint is what's keeping real pods off it), and could otherwise pick it as a scale-down candidate before it ever finishes onboarding — wasting the entire attach cycle and forcing the next scale-up attempt to start from zero.
 
 Tune both `MAX_CONCURRENT_JOBS` and `JOB_WAIT_TIMEOUT_SECONDS` the same way as any other ConfigMap value — see [Updating configuration after deployment](DAY2-OPERATIONS.md#updating-configuration-after-deployment). `vlan-config-controller` reads them from its own environment at process start, so a plain `kubectl rollout restart deployment/vlan-config-controller -n kube-system` after updating the ConfigMap (or the `kubectl set env` live-patch shortcut) is enough to pick up a new value — no image rebuild needed.
+
+---
+
+## Using an external VLAN IPAM
+
+By default `vlan-ip-controller` picks each node's VLAN IP itself (etcd compare-and-swap plus a live Linode scan). Each cluster's etcd only knows its own allocations, so two clusters sharing one VLAN need disjoint `SUBNET`s (see `docs/TROUBLESHOOTING.md` #33). With `IP_ALLOCATOR: "ipam"`, IPs are instead claimed from an external VLAN IPAM: one service per Linode account that tracks every address on the VLAN, so any number of clusters (and non-LKE hosts) can share a VLAN safely.
+
+**How it works.** When a node needs a VLAN IP, `vlan-ip-controller` calls the IPAM's `POST /api/v1/claim` with the key `lke-<LKE_CLUSTER_ID>-<linode_id>`, bound to that Linode. The same Linode always gets the same IP back, so a retried or restarted onboarding never takes a second address. The IPAM checks Linode live before handing out a new IP. Nothing else in the attach cycle changes: jobs, the controller and etcd locks work exactly as before.
+
+**How IPs are released.** Two independent paths, so a missed event never leaks an address:
+
+1. **The IPAM itself** (primary): it polls Linode account events every 5 minutes and frees the IPs of a deleted Linode. An LKE node deletion stays "scheduled" for a few minutes; the IPAM keeps re-checking it until it finishes. Seen live: about 7 minutes from scale-down to release. This needs a Tether build with the release-on-delete fix (branch `fix/release-on-delete`, commit `c32ea25` or later) - older builds skipped LKE deletions and never freed those IPs.
+2. **`vlan-ip-reconciler`** (backstop): every 15 minutes it asks `vlan-ip-controller` (`POST /api/v1/ipam/reconcile`) to check every claim this cluster made (`lke-<LKE_CLUSTER_ID>-*`). A claim whose Linode answers a definite 404 on two runs at least `MIN_CONFIRM_AGE_SECONDS` (default 900) apart is released in the IPAM, at most `MAX_AUTO_RELEASE_PER_RUN` per run. Any other answer (401/403/5xx/timeout) counts as unknown and is never acted on. Claims of other clusters and non-LKE hosts on the same network are never touched; addresses imported from an existing VLAN (no `lke-` key) are freed only by path 1.
+
+A replacement node (recycle, autoscaler) is a new Linode, so it claims a new key and gets its own IP; the old Linode's IP is freed by the paths above and can be handed out again.
+
+**Requirements**
+
+1. **Network path over the VPC.** `vlan-ip-controller` pods must reach the IPAM's VPC address (`IPAM_URL`).
+   - LKE Enterprise: every node, including infra-pool, is on the cluster's VPC (`lke<cluster-id>`). Give the IPAM instance an interface in that VPC's subnet. Verified live.
+   - LKE Standard: infra-pool nodes have no VPC (only app-pool nodes get one, through `ENABLE_VPC_INTERFACE`), so the IPAM is not reachable over the VPC from where `vlan-ip-controller` runs. Not supported yet in this mode.
+   - Allow TCP to the IPAM port from the VPC subnet in the IPAM instance's Cloud Firewall (and in the host firewall, e.g. ufw, if enabled).
+   - **Clusters in another subnet of the same VPC** (e.g. a second LKE-E cluster created inside an existing VPC): the IPAM host only has a connected route to its own subnet, and its default route is the public interface, so its replies to the other subnet leave through the public interface and are lost (found live: `IPAM unreachable` from the second cluster). Add a route for each cluster subnet via the IPAM's own VPC subnet gateway (the first address of that subnet), persistently. On a Linode with Network Helper (systemd-networkd), use a drop-in, which Network Helper does not overwrite:
+     ```bash
+     # IPAM's VPC interface is eth2 in 10.0.0.0/13 (gateway 10.0.0.1); the cluster's subnet is 10.8.0.0/13
+     mkdir -p /etc/systemd/network/05-eth2.network.d
+     printf '[Route]\nDestination=10.8.0.0/13\nGateway=10.0.0.1\n' > /etc/systemd/network/05-eth2.network.d/lke-subnets.conf
+     networkctl reload && networkctl reconfigure eth2
+     ip route get 10.8.0.2   # must say "via 10.0.0.1 dev eth2"
+     ```
+     Or give the IPAM an interface in each cluster's subnet instead.
+2. **Network registered in the IPAM:** label = `VLAN_LABEL` (or set `IPAM_NETWORK_LABEL`), the cluster's region, the VLAN's real CIDR, the gateway if any. Approvals must be off for it.
+3. **Operator-role token:** create an IPAM user with role `operator` and put its token in `00-vlan-manager-ipam-secret.yaml` (copy from `00-vlan-manager-ipam-secret.example.template.yaml`). This Secret is separate from `vlan-manager-secrets` and not immutable, so rotating the token is "edit the file, re-run the script".
+4. **Existing nodes:** run an IPAM sync with "import untracked" before switching, so addresses already attached are recorded. The IPAM's live check avoids them regardless.
+5. **Release on delete must stay on** in the IPAM (`IPAM_RELEASE_ON_DELETE=1`, its default). Do not mark LKE node IPs sticky: a replacement node has a new name, so a held sticky IP would never be reused.
+
+**Configuration** (ConfigMap): `IP_ALLOCATOR: "ipam"`, `IPAM_URL`, optional `IPAM_NETWORK_LABEL`, `IPAM_ACCOUNT`, `IPAM_TIMEOUT_SECONDS`. Re-run `./00-Orchestration-script.sh`: it applies the IPAM Secret and restarts `vlan-ip-controller`, nothing else. Its log then shows `IP_ALLOCATOR=ipam: IPAM reachable at ..., token role 'operator'`.
+
+**What changes in this mode**
+
+- `SUBNET` is no longer the allocation pool; the IPAM network is. To keep part of the VLAN out of LKE's hands, reserve it in the IPAM. If `VLAN_CIDR` is set, an IP outside it is refused.
+- The node's VLAN prefix comes from the IPAM network's CIDR.
+- No `/vlan/ip/` etcd keys are written and `/release` refuses. `vlan-ip-reconciler` runs the duplicate check and the release backstop above, never the etcd orphan logic. `/vlan/ip/` keys left from before the switch are ignored (harmless; delete them if you want a clean etcd).
+- IPAM unreachable or erroring: `/allocate` returns 503 and new nodes wait (never powered off without an IP). Onboarded nodes are unaffected; the IPAM is never in the data path.
+- Claims are serialized per `vlan-ip-controller` replica (each makes the IPAM scan the region live): roughly 10-20 s per new node per replica, depending on the account's size.
+- Several clusters can share one VLAN **and the same `SUBNET`** through one IPAM (verified live: an LKE-E cluster on legacy config profiles and one on Linode Interfaces, scaling up at the same time). Give each cluster its own operator user so the IPAM audit log shows which cluster claimed what.
 
 ---
 

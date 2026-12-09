@@ -33,12 +33,35 @@ DEPLOYMENT_SUCCESS="false"
 # later in this run. Checked once, up front, before this script changes
 # anything - deliberately not re-checked later, so a mid-run failure
 # can't second-guess what was true at the start.
-is_fresh_deploy() {
-  ! kubectl get statefulset etcd -n kube-system >/dev/null 2>&1 &&
-  ! kubectl get deployment vlan-config-controller -n kube-system >/dev/null 2>&1 &&
-  ! kubectl get deployment vlan-ip-controller -n kube-system >/dev/null 2>&1 &&
-  ! kubectl get daemonset vlan-manager -n kube-system >/dev/null 2>&1
+#
+# A resource only counts as absent on a confirmed "not found" (exit 0 with
+# --ignore-not-found and empty output). Any other kubectl error - wrong or
+# missing kubeconfig, API server unreachable, expired credentials - makes
+# the run count as NOT fresh, so a later failure can never tear anything
+# down. Found in testing: with a kubeconfig path that did not resolve,
+# every `kubectl get` failed, the old `! kubectl get ...` checks read that
+# as "nothing deployed", and the first error then started the full teardown
+# (it only did no harm because kubectl was not talking to a real cluster).
+resource_absent() {
+  local out
+  out="$(kubectl get "$1" "$2" -n kube-system --ignore-not-found -o name 2>/dev/null)" || return 1
+  [[ -z "$out" ]]
 }
+
+is_fresh_deploy() {
+  resource_absent statefulset etcd &&
+  resource_absent deployment vlan-config-controller &&
+  resource_absent deployment vlan-ip-controller &&
+  resource_absent daemonset vlan-manager
+}
+
+# Refuse to start if the cluster cannot be reached at all: nothing below can
+# work, and is_fresh_deploy() cannot tell a fresh cluster from an
+# unreachable one.
+if ! kubectl get namespace kube-system -o name >/dev/null 2>&1; then
+  echo "ERROR: cannot reach the Kubernetes API with the current kubeconfig (kubectl get namespace kube-system failed). Check KUBECONFIG / your current context and re-run. Nothing was changed."
+  exit 1
+fi
 
 if is_fresh_deploy; then
   IS_FRESH_DEPLOY="true"
@@ -492,7 +515,14 @@ apply_vlan_config_controller() {
   # consolidate.sh's Step 2. Once migrated, this Deployment's manifest is
   # owned by post-migration-consolidate.sh alone.
   if infra_pool_migration_already_done; then
-    log "This cluster has already been through post-migration-consolidate.sh (etcd is on vlan-ready, not infra-pool) - skipping vlan-config-controller re-apply so this run doesn't move it back."
+    # Re-apply the POST-migration manifest (the same file
+    # post-migration-consolidate.sh applies), never the infra-pool one. This
+    # used to just return, so an upgrade of a migrated cluster never applied
+    # manifest changes to the controller (v1.0.3's `exec` fix, needed for the
+    # shutdown hand-back, was found missing this way in testing).
+    log "This cluster has already been through post-migration-consolidate.sh (etcd is on vlan-ready, not infra-pool) - re-applying post-migration/10-vlan-config-controller.yaml so it stays on vlan-ready nodes."
+    ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379" envsubst '${ETCD_ENDPOINTS}' < post-migration/10-vlan-config-controller.yaml | kubectl apply -f - || { echo "Failed to re-apply post-migration vlan-config-controller"; exit 1; }
+    kubectl -n kube-system rollout status deployment/vlan-config-controller --timeout=300s || { echo "Controller failed to become ready"; exit 1; }
     return 0
   fi
 
@@ -666,8 +696,12 @@ Apply_etcd_endpoint_vlan_ip_controller_deployment() {
     # would silently move it back onto a pool that may no longer exist.
     APPLY_RC=0
     if infra_pool_migration_already_done; then
-        log "This cluster has already been through post-migration-consolidate.sh - skipping vlan-ip-controller re-apply so this run doesn't move it back."
-        return 0
+        # Same as apply_vlan_config_controller(): re-apply the post-migration
+        # manifest instead of skipping, so manifest changes still reach a
+        # migrated cluster on upgrade.
+        log "This cluster has already been through post-migration-consolidate.sh - re-applying post-migration/06-vlan-ip-controller-deployment.yaml so it stays on vlan-ready nodes."
+        ETCD_ENDPOINTS="http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379" envsubst '${ETCD_ENDPOINTS}' < post-migration/06-vlan-ip-controller-deployment.yaml | kubectl apply -f -
+        return $?
     fi
     NODE_COUNT=$(get_worker_node_count)
     log "Detected $NODE_COUNT worker node(s) in the cluster."
@@ -744,6 +778,62 @@ get_cm_value() {
 # ever) or still has the infra-pool nodeSelector, migration has NOT
 # happened - proceed with pinning as normal.
 #############################################
+# infra_pin_patch KIND NAME [NAMESPACE]
+# Prints the merge patch that pins an LKE system workload where it belongs, or
+# nothing if it is already pinned with every toleration it needs. PIN_MODE:
+#   infra    (default) - nodeSelector infra-pool=true + the infra-pool toleration
+#   migrated - after post-migration-consolidate.sh: off infra-pool, required
+#              vlan-ready affinity + the vlan-not-ready toleration (the same
+#              shape that script applies)
+#
+# A JSON merge patch REPLACES a list, so patching `tolerations` with only our
+# entry silently drops every toleration the workload shipped with. Found live
+# on a fresh LKE-E cluster whose app pool was tainted from the start:
+# cilium-operator lost `node.kubernetes.io/not-ready`, so it could not schedule
+# onto the infra-pool nodes - which were NotReady precisely because
+# cilium-operator wasn't running. Every node stayed NotReady forever. The patch
+# therefore keeps the existing tolerations and appends what is missing.
+# cilium-operator also always gets the tolerations LKE ships it with, so a
+# re-run repairs a cluster that an older version pinned with the replace.
+#
+# The reverse also happens: LKE's add-on manager re-applies its own manifests
+# (seen live after an LKE add-on update on a migrated LKE Standard cluster) and
+# puts each workload's tolerations back to the shipped list while keeping our
+# nodeSelector/affinity - the new pods then fit no node, and
+# csi-linode-controller/calico-kube-controllers were down for 36 h. Because the
+# check compares tolerations too, every re-run of this script repairs that.
+#############################################
+PIN_MODE="infra"
+INFRA_POOL_TOLERATION='{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}'
+VLAN_NOT_READY_TOLERATION='{"key":"vlan-not-ready","operator":"Equal","value":"true","effect":"NoSchedule"}'
+MIGRATED_AFFINITY='{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"vlan-ready","operator":"In","values":["true"]},{"key":"infra-pool","operator":"NotIn","values":["true"]}]}]}}}'
+CILIUM_OPERATOR_REQUIRED_TOLERATIONS='[{"key":"node.kubernetes.io/not-ready","operator":"Exists"},{"key":"node.cilium.io/agent-not-ready","operator":"Exists"},{"key":"node.cloudprovider.kubernetes.io/uninitialized","operator":"Exists"}]'
+
+pin_target_desc() {
+  if [[ "$PIN_MODE" == "migrated" ]]; then echo "vlan-ready nodes"; else echo "infra-pool"; fi
+}
+
+infra_pin_patch() {
+  local kind="$1" name="$2" ns="${3:-kube-system}" cur extra='[]'
+  cur="$(kubectl get "$kind" "$name" -n "$ns" -o json 2>/dev/null)" || return 1
+  [[ "$name" == "cilium-operator" ]] && extra="$CILIUM_OPERATOR_REQUIRED_TOLERATIONS"
+  if [[ "$PIN_MODE" == "migrated" ]]; then
+    jq -c --argjson add "[$VLAN_NOT_READY_TOLERATION]" --argjson extra "$extra" --argjson aff "$MIGRATED_AFFINITY" '
+      (.spec.template.spec.tolerations // []) as $have
+      | ($have + [ ($add + $extra)[] | . as $t | select(($have | index([$t])) == null) ]) as $want
+      | if ((.spec.template.spec.nodeSelector // {}) | has("infra-pool") | not)
+           and (.spec.template.spec.affinity == $aff) and ($want == $have) then empty
+        else {"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":null},"tolerations":$want,"affinity":$aff}}}} end' <<<"$cur"
+  else
+    jq -c --argjson add "[$INFRA_POOL_TOLERATION]" --argjson extra "$extra" '
+      (.spec.template.spec.tolerations // []) as $have
+      | ($have + [ ($add + $extra)[] | . as $t | select(($have | index([$t])) == null) ]) as $want
+      | if ((.spec.template.spec.nodeSelector // {})["infra-pool"] == "true") and ($want == $have) then empty
+        else {"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":$want}}}} end' <<<"$cur"
+  fi
+}
+
+#############################################
 infra_pool_migration_already_done() {
   if ! kubectl get statefulset etcd -n kube-system >/dev/null 2>&1; then
     return 1
@@ -775,7 +865,7 @@ infra_pool_migration_already_done() {
 # recipe, on a cluster that's deliberately not migrated).
 #############################################
 auto_pin_coredns() {
-  log "Looking for the CoreDNS deployment to auto-pin to infra-pool..."
+  log "Looking for the CoreDNS deployment to auto-pin to $(pin_target_desc)..."
 
   if ! command -v jq >/dev/null 2>&1; then
     log "jq not found - skipping automatic CoreDNS pinning. Pin it manually per docs/DEPLOYMENT.md Installation step 2."
@@ -807,22 +897,27 @@ auto_pin_coredns() {
   coredns_ns="${matches%%/*}"
   coredns_deploy="${matches##*/}"
 
-  local current_pin
-  current_pin="$(kubectl get deployment "$coredns_deploy" -n "$coredns_ns" -o jsonpath='{.spec.template.spec.nodeSelector.infra-pool}' 2>/dev/null)"
-  if [[ "$current_pin" == "true" ]]; then
-    log "${coredns_ns}/${coredns_deploy} already pinned to infra-pool. Nothing to do."
+  local pin_patch
+  pin_patch="$(infra_pin_patch deployment "$coredns_deploy" "$coredns_ns")" || {
+    log "Could not read ${coredns_ns}/${coredns_deploy}. Pin it manually per docs/DEPLOYMENT.md Installation step 2."
+    return 0
+  }
+  if [[ -z "$pin_patch" ]]; then
+    log "${coredns_ns}/${coredns_deploy} already pinned to $(pin_target_desc). Nothing to do."
     return 0
   fi
 
-  log "Pinning ${coredns_ns}/${coredns_deploy} to infra-pool (this triggers a CoreDNS rolling restart - brief DNS disruption while it reschedules, same as the documented manual step)..."
-  if ! kubectl patch deployment "$coredns_deploy" -n "$coredns_ns" --type merge -p \
-    '{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}' >/dev/null 2>&1; then
+  log "Pinning ${coredns_ns}/${coredns_deploy} to $(pin_target_desc) (this triggers a CoreDNS rolling restart - brief DNS disruption while it reschedules, same as the documented manual step)..."
+  if ! kubectl patch deployment "$coredns_deploy" -n "$coredns_ns" --type merge -p "$pin_patch" >/dev/null 2>&1; then
     log "Failed to patch ${coredns_ns}/${coredns_deploy}. Pin it manually per docs/DEPLOYMENT.md Installation step 2."
     return 0
   fi
 
-  kubectl rollout status deployment/"$coredns_deploy" -n "$coredns_ns" --timeout=300s
-  log "CoreDNS (${coredns_ns}/${coredns_deploy}) pinned to infra-pool."
+  if kubectl rollout status deployment/"$coredns_deploy" -n "$coredns_ns" --timeout=300s; then
+    log "CoreDNS (${coredns_ns}/${coredns_deploy}) pinned to $(pin_target_desc)."
+  else
+    log "WARNING: CoreDNS (${coredns_ns}/${coredns_deploy}) was patched but its rollout did not finish within 5 min - check: kubectl -n ${coredns_ns} get pods -o wide | grep -i coredns"
+  fi
 }
 
 #############################################
@@ -854,6 +949,8 @@ auto_pin_coredns() {
 #############################################
 LKE_SYSTEM_DEPLOYMENTS_NEEDING_PIN=(
   cilium-operator
+  # New in LKE-E v1.36 (found live: stuck Pending on a fresh cluster).
+  cilium-operator-autoscaler
   calico-kube-controllers
   calico-typha-autoscaler
   coredns-autoscaler
@@ -874,10 +971,9 @@ LKE_SYSTEM_STATEFULSETS_NEEDING_PIN=(
 )
 
 auto_pin_lke_system_components() {
-  log "Checking for other LKE-managed kube-system workloads that need pinning to infra-pool (cilium-operator, calico controllers, konnectivity, csi-linode-controller, etc. - see comment above)..."
+  log "Checking for other LKE-managed kube-system workloads that need pinning to $(pin_target_desc) (cilium-operator, calico controllers, konnectivity, csi-linode-controller, etc. - see comment above)..."
 
-  local patch='{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
-  local name
+  local name patch
   local -a pending_deployments=()
   local -a pending_statefulsets=()
 
@@ -893,13 +989,12 @@ auto_pin_lke_system_components() {
     if ! kubectl get deployment "$name" -n kube-system >/dev/null 2>&1; then
       continue
     fi
-    local current_pin
-    current_pin="$(kubectl get deployment "$name" -n kube-system -o jsonpath='{.spec.template.spec.nodeSelector.infra-pool}' 2>/dev/null)"
-    if [[ "$current_pin" == "true" ]]; then
-      log "kube-system/${name} already pinned to infra-pool. Nothing to do."
+    patch="$(infra_pin_patch deployment "$name")" || continue
+    if [[ -z "$patch" ]]; then
+      log "kube-system/${name} already pinned to $(pin_target_desc). Nothing to do."
       continue
     fi
-    log "Pinning kube-system/${name} to infra-pool..."
+    log "Pinning kube-system/${name} to $(pin_target_desc)..."
     if kubectl patch deployment "$name" -n kube-system --type merge -p "$patch" >/dev/null 2>&1; then
       pending_deployments+=("$name")
     else
@@ -911,13 +1006,12 @@ auto_pin_lke_system_components() {
     if ! kubectl get statefulset "$name" -n kube-system >/dev/null 2>&1; then
       continue
     fi
-    local current_pin
-    current_pin="$(kubectl get statefulset "$name" -n kube-system -o jsonpath='{.spec.template.spec.nodeSelector.infra-pool}' 2>/dev/null)"
-    if [[ "$current_pin" == "true" ]]; then
-      log "kube-system/${name} already pinned to infra-pool. Nothing to do."
+    patch="$(infra_pin_patch statefulset "$name")" || continue
+    if [[ -z "$patch" ]]; then
+      log "kube-system/${name} already pinned to $(pin_target_desc). Nothing to do."
       continue
     fi
-    log "Pinning kube-system/${name} to infra-pool..."
+    log "Pinning kube-system/${name} to $(pin_target_desc)..."
     if kubectl patch statefulset "$name" -n kube-system --type merge -p "$patch" >/dev/null 2>&1; then
       # StatefulSets don't recreate an already-Pending pod on template
       # change by themselves - force it so this actually takes effect now,
@@ -947,7 +1041,7 @@ auto_pin_lke_system_components() {
   local i
   for i in "${!wait_pids[@]}"; do
     if wait "${wait_pids[$i]}"; then
-      log "kube-system/${wait_names[$i]} pinned to infra-pool."
+      log "kube-system/${wait_names[$i]} pinned to $(pin_target_desc)."
     else
       log "kube-system/${wait_names[$i]} rollout did not finish within the timeout - it was patched, but may still be rolling out or stuck. Check manually: kubectl rollout status deployment/${wait_names[$i]} -n kube-system"
     fi
@@ -1159,8 +1253,11 @@ ensure_infra_pool() {
     if infra_pool_migration_already_done; then
       log "This cluster has already been through post-migration-consolidate.sh (etcd is on vlan-ready, not infra-pool) - skipping CoreDNS/LKE-system-component pinning so this run doesn't fight that migration. See infra_pool_migration_already_done()'s comment."
     else
-      auto_pin_coredns
+      # System components first: on LKE-E, CoreDNS can't become ready until
+      # cilium-operator runs, so pinning CoreDNS first waited out its full
+      # rollout timeout on a cluster whose app pool was tainted from the start.
       auto_pin_lke_system_components
+      auto_pin_coredns
     fi
   fi
 }
@@ -1380,7 +1477,20 @@ echo "Applying ConfigMap for VLAN Manager Configuration..."
 kubectl apply -f 00-vlan-manager-configmap.yaml || exit 1
 
 echo "Applying Secret for VLAN Manager (LINODE_API_KEY / LINODE_CLI_CONFIG)..."
-kubectl apply -f 00-vlan-manager-secret.yaml || exit 1
+if ! kubectl apply -f 00-vlan-manager-secret.yaml; then
+  log "ERROR: applying vlan-manager-secrets failed. It is immutable: if you changed 00-vlan-manager-secret.yaml, delete the Secret (kubectl -n kube-system delete secret vlan-manager-secrets), re-run this script, then restart every pod that uses it. Nothing else was changed."
+  exit 1
+fi
+
+# Optional, separate and NOT immutable: the external IPAM token
+# (IP_ALLOCATOR=ipam). Kept out of vlan-manager-secrets on purpose - an
+# immutable Secret cannot be updated in place, and a delete + recreate was
+# seen live not to reach newly started pods (kubelet kept serving its cached
+# copy). A mutable Secret is updated with a plain apply.
+if [[ -f 00-vlan-manager-ipam-secret.yaml ]]; then
+  echo "Applying Secret for the external IPAM (vlan-manager-ipam)..."
+  kubectl apply -f 00-vlan-manager-ipam-secret.yaml || exit 1
+fi
 
 # === Step 3.4: Ensure infra-pool exists (opt-in auto-create) or is    ===
 # === labeled/tainted (if manually created), then auto-pin CoreDNS to  ===
@@ -1397,7 +1507,24 @@ kubectl apply -f 00-vlan-manager-secret.yaml || exit 1
 # with no infra-pool nodes to schedule onto - etcd would then hang forever
 # waiting for pods that can never be placed. Fail fast instead: this
 # solution cannot run without a working infra-pool.
-if ! ensure_infra_pool; then
+# Skipped on a cluster already migrated with post-migration-consolidate.sh:
+# nothing runs on infra-pool any more, and once the pool has been deleted
+# (the documented last step of that migration) AUTO_CREATE_INFRA_POOL=true
+# made every later run - every upgrade - create a new, unused 3-node
+# infra-pool (found in testing).
+if infra_pool_migration_already_done; then
+    log "This cluster has already been through post-migration-consolidate.sh (etcd is on vlan-ready, not infra-pool) - skipping infra-pool setup."
+    # Still re-assert the post-migration placement of LKE's system workloads:
+    # LKE's add-on manager can reset their tolerations (see infra_pin_patch()),
+    # which leaves CoreDNS/CSI/Calico controllers unschedulable. A no-op when
+    # they are intact.
+    if command -v jq >/dev/null 2>&1; then
+      PIN_MODE="migrated"
+      auto_pin_lke_system_components
+      auto_pin_coredns
+      PIN_MODE="infra"
+    fi
+elif ! ensure_infra_pool; then
     echo "infra-pool setup failed - see the error above. Deployment cannot continue without a working infra-pool (etcd/CoreDNS/Kyverno have nowhere to schedule)."
     exit 1
 fi
@@ -1435,6 +1562,96 @@ while true; do
     echo "etcd pods not ready yet. Ready: $ready_count / Total: $total. Retrying in 5 seconds..."
     sleep 5
 done
+
+#############################################
+# Restart long-running workloads whose scripts changed
+#############################################
+# vlan-manager, vlan-config-controller and vlan-ip-controller copy their
+# script out of the vlan-manager-scripts ConfigMap once, at container start.
+# Recreating the ConfigMap does not restart them, so an upgrade used to leave
+# every workload whose MANIFEST did not change on the old code - found in
+# testing: after re-running this script from v1.0.3 on a v1.0.2 cluster,
+# vlan-ip-controller still ran v1.0.2's 06-rest-api.py (no Linode Interfaces
+# support in its scan), and on a cluster migrated with
+# post-migration-consolidate.sh the controller did too.
+#
+# Each workload records the checksum of scripts/ it was last restarted for
+# (a metadata annotation, which never triggers a rollout by itself). If it
+# differs and any of its pods started before this run recreated the
+# ConfigMap, roll it. A fresh deploy, or a workload this run already rolled
+# (manifest change), only gets the annotation - no second restart. Restarting
+# vlan-manager does not reboot nodes that already have their VLAN.
+SCRIPTS_HASH_ANNOTATION="linode-lke-private-network/scripts-sha256"
+
+scripts_checksum() {
+  local d="$1"
+  ( cd "$d" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do printf '%s\n' "$f"; cat "$f"; done ) \
+    | { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -c1-16
+}
+
+sha16() { { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; } | cut -c1-16; }
+
+# Hash of a ConfigMap's/Secret's data (sorted). Never printed - only compared.
+k8s_data_hash() {
+  kubectl -n kube-system get "$1" "$2" -o json 2>/dev/null | jq -S -c '.data // {}' | sha16
+}
+
+# Restart workloads whose inputs changed since this script last rolled them:
+#   - scripts (vlan-manager-scripts ConfigMap) and the vlan-manager-secrets
+#     Secret -> all three workloads (they copy scripts / read the token at start);
+#   - the vlan-manager-config ConfigMap and the optional vlan-manager-ipam
+#     Secret -> vlan-ip-controller only (stateless; reads IP_ALLOCATOR /
+#     IPAM_* / SUBNET at start). vlan-manager is
+#     deliberately NOT restarted for a ConfigMap edit: some keys (e.g.
+#     ENABLE_VPC_INTERFACE) would make every existing node reconfigure and
+#     reboot just because this script was re-run - DAY2-OPERATIONS.md says
+#     which keys need a manual restart.
+# The last-rolled hash is kept in an annotation. On the first run with this
+# logic (no annotation yet) a workload is restarted only if its pods predate
+# the scripts ConfigMap, as before, so fresh deploys are never restarted.
+roll_workloads_on_script_change() {
+  local scripts_hash secret_hash ipam_secret_hash config_hash hash cm_ts kind name cur selector oldest kw reason
+  if ! command -v jq >/dev/null 2>&1 || [[ -z "${SCRIPTS_DIR:-}" ]]; then
+    log "WARNING: jq not found (or scripts directory unknown) - not checking whether running workloads need a restart for new scripts. After an upgrade, run: kubectl -n kube-system rollout restart deployment/vlan-ip-controller deployment/vlan-config-controller daemonset/vlan-manager"
+    return 0
+  fi
+  scripts_hash="$(scripts_checksum "${SCRIPTS_DIR}")" || return 0
+  [[ -z "$scripts_hash" ]] && return 0
+  secret_hash="$(k8s_data_hash secret vlan-manager-secrets)" || secret_hash=""
+  ipam_secret_hash="$(k8s_data_hash secret vlan-manager-ipam)" || ipam_secret_hash=""
+  config_hash="$(k8s_data_hash cm vlan-manager-config)" || config_hash=""
+  cm_ts="$(kubectl -n kube-system get cm vlan-manager-scripts -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null)"
+  for kw in deployment/vlan-ip-controller deployment/vlan-config-controller daemonset/vlan-manager; do
+    kind="${kw%%/*}"; name="${kw##*/}"
+    kubectl -n kube-system get "$kind" "$name" >/dev/null 2>&1 || continue
+    hash="$(printf 'scripts=%s secret=%s' "$scripts_hash" "$secret_hash" | sha16)"
+    if [[ "$name" == "vlan-ip-controller" ]]; then
+      hash="$(printf 'scripts=%s secret=%s config=%s ipam=%s' "$scripts_hash" "$secret_hash" "$config_hash" "$ipam_secret_hash" | sha16)"
+    fi
+    cur="$(kubectl -n kube-system get "$kind" "$name" -o json | jq -r --arg a "$SCRIPTS_HASH_ANNOTATION" '.metadata.annotations[$a] // ""')"
+    if [[ "$cur" == "$hash" ]]; then
+      continue
+    fi
+    reason=""
+    if [[ -n "$cur" ]]; then
+      reason="scripts, Secret or (vlan-ip-controller only) ConfigMap changed since its last rollout"
+    else
+      selector="$(kubectl -n kube-system get "$kind" "$name" -o json | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')"
+      oldest="$(kubectl -n kube-system get pods -l "$selector" -o json | jq -r '[.items[].status.startTime // empty] | sort | .[0] // ""')"
+      if [[ -n "$cm_ts" && -n "$oldest" && "$oldest" < "$cm_ts" ]]; then
+        reason="scripts changed and some pods still run the previous ones"
+      fi
+    fi
+    if [[ -n "$reason" ]]; then
+      log "${kind}/${name}: ${reason} - rolling restart."
+      kubectl -n kube-system rollout restart "$kind" "$name" || { log "WARNING: rollout restart of ${kind}/${name} failed - restart it manually to pick up the change."; continue; }
+      if ! kubectl -n kube-system rollout status "$kind" "$name" --timeout=1200s; then
+        log "WARNING: ${kind}/${name} rollout did not finish within 20 min (a node may be mid-onboarding or offline). It continues in the background; check: kubectl -n kube-system rollout status ${kind}/${name}"
+      fi
+    fi
+    kubectl -n kube-system annotate "$kind" "$name" --overwrite "${SCRIPTS_HASH_ANNOTATION}=${hash}" >/dev/null || true
+  done
+}
 
 #############################################
 # Deployment Mode Selection
@@ -1486,6 +1703,7 @@ if [[ "${ENABLE_VLAN}" == "false" ]]; then
       
   echo "Orchestration Complete! VLAN Manager is fully operational."
 
+  roll_workloads_on_script_change
   log "VPC-only deployment completed."
   DEPLOYMENT_SUCCESS="true"
   exit 0
@@ -1654,6 +1872,7 @@ else
     echo "ENABLE_IP_RECONCILER=false → skipping VLAN IP Reconciler CronJob."
 fi
 
+roll_workloads_on_script_change
 echo "Orchestration Complete! VLAN Manager is fully operational."
 DEPLOYMENT_SUCCESS="true"
 exit 0

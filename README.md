@@ -113,8 +113,14 @@ kubectl get deployments -A | grep -i dns
 ```
 Then patch whichever Deployment actually runs CoreDNS:
 ```bash
-kubectl patch deployment <coredns-deployment-name> -n kube-system --type merge -p \
-  '{"spec":{"template":{"spec":{"nodeSelector":{"infra-pool":"true"},"tolerations":[{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}]}}}}'
+# Pins a workload to infra-pool, KEEPING the tolerations it already has
+# (a merge patch replaces the whole tolerations list - see TROUBLESHOOTING #15).
+pin_infra() {  # usage: pin_infra <kind> <name> [namespace]
+  local ns="${3:-kube-system}" t='{"key":"infra-pool","operator":"Equal","value":"true","effect":"NoSchedule"}'
+  kubectl -n "$ns" patch "$1" "$2" --type merge -p "$(kubectl -n "$ns" get "$1" "$2" -o json | jq -c --argjson t "$t" \
+    '{spec:{template:{spec:{nodeSelector:{"infra-pool":"true"},tolerations:(((.spec.template.spec.tolerations // []) - [$t]) + [$t])}}}}')"
+}
+pin_infra deployment <coredns-deployment-name>
 kubectl rollout status deployment/<coredns-deployment-name> -n kube-system
 ```
 Do this now, not after etcd/the controller are already running and depending on DNS — the rolling restart this triggers causes a brief cluster-wide DNS blip, which can cascade into a stranded node if it happens mid-deployment. Re-check after cluster upgrades; some LKE versions periodically reconcile the CoreDNS add-on and silently revert this patch.

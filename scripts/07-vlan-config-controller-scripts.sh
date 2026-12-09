@@ -728,6 +728,40 @@ job_in_flight() {
   return 1
 }
 
+# ------------------------------------------------------------
+# A "processing" job with no processing_at was claimed by a controller older
+# than v1.0.3 (which never recorded when it claimed a job). If that older
+# controller was replaced mid-job - which is exactly what an upgrade does -
+# nothing would ever finish the job: is_stale_processing_job needs
+# processing_at, and vlan-manager's in-flight guard just waits on a
+# "processing" job. Found live upgrading v1.0.2 -> v1.0.3 during a scale-up:
+# the node stayed un-onboarded forever (and would have stayed powered off
+# forever had the old controller died after the shutdown).
+# Fix: stamp processing_at = now on such a job (CAS on its exact value, so a
+# still-running old worker that moves the job on simply wins). The normal
+# stale recovery then takes over after STALE_PROCESSING_SECONDS, which is
+# longer than an old worker can still be working on it (its two waits are
+# bounded by JOB_WAIT_TIMEOUT_SECONDS each), so the two never overlap.
+# ------------------------------------------------------------
+is_unstamped_processing_job() {
+  jq -e '.status == "processing" and ((.processing_at // "") == "")' <<<"$1" >/dev/null 2>&1
+}
+
+stamp_unstamped_processing_job() {
+  local EP="$1" KEY_RAW="$2" VALUE_RAW="$3" stamped resp
+  stamped="$(jq -c --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '.processing_at = $ts | .processing_by = (.processing_by // "pre-v1.0.3-controller")' <<<"$VALUE_RAW")" || return 0
+  [[ -z "$stamped" ]] && return 0
+  resp="$(curl -s --max-time 5 -X POST "$EP/v3/kv/txn" \
+    -H "Content-Type: application/json" \
+    -d "{\"compare\":[{\"target\":\"VALUE\",\"key\":\"$(b64 "$KEY_RAW")\",\"value\":\"$(b64 "$VALUE_RAW")\"}],
+         \"success\":[{\"request_put\":{\"key\":\"$(b64 "$KEY_RAW")\",\"value\":\"$(b64 "$stamped")\"}}],
+         \"failure\":[]}")" || return 0
+  if jq -e '.succeeded == true' <<<"$resp" >/dev/null 2>&1; then
+    log WARN "Job $KEY_RAW is 'processing' with no processing_at (claimed by a controller older than v1.0.3, e.g. one replaced by an upgrade). Recorded the time now; it will be recovered as stale after ${STALE_PROCESSING_SECONDS}s if nothing finishes it first."
+  fi
+}
+
 dispatch_jobs() {
   local EP="$1" RESPONSE="$2"
   local ITEM KEY_RAW VALUE_RAW STATUS NOW_TS
@@ -744,7 +778,10 @@ dispatch_jobs() {
     STATUS=$(echo "$VALUE_RAW" | jq -r '.status')
 
     if [[ "$STATUS" != "pending" ]]; then
-      if is_stale_processing_job "$VALUE_RAW"; then
+      if is_unstamped_processing_job "$VALUE_RAW"; then
+        stamp_unstamped_processing_job "$EP" "$KEY_RAW" "$VALUE_RAW"
+        continue
+      elif is_stale_processing_job "$VALUE_RAW"; then
         log WARN "Found a stale 'processing' job ($KEY_RAW, older than ${STALE_PROCESSING_SECONDS}s) - its worker died mid-job. Recovering."
       elif is_recoverable_offline_timeout_job "$VALUE_RAW"; then
         NOW_TS=$(date +%s)

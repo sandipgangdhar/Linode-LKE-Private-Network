@@ -16,6 +16,7 @@ comes up as this repo's automation runs on live clusters over time.
 
 - [Removing a specific node from a live cluster](#removing-a-specific-node-from-a-live-cluster)
 - [Updating configuration after deployment](#updating-configuration-after-deployment)
+- [Upgrading to a new release](#upgrading-to-a-new-release)
 - [Migration: Retiring `infra-pool`](#migration-retiring-infra-pool)
 - [Uninstallation](#uninstallation)
 - [Recovering a stuck `vlan-config-controller`](#recovering-a-stuck-vlan-config-controller)
@@ -367,6 +368,30 @@ kubectl -n kube-system exec deploy/vlan-config-controller -- env | grep ETCD_END
 kubectl logs -n kube-system deploy/vlan-config-controller --tail=15
 ```
 A real `http://etcd-N...` value (not the literal string `${ETCD_ENDPOINTS}`) and the absence of a repeating `No healthy etcd endpoint reachable` log line confirm it worked.
+
+---
+
+## Upgrading to a new release
+
+An upgrade is a re-run of `00-Orchestration-script.sh` from the new release, with your existing ConfigMap and Secret files. Nodes that already have their VLAN are not rebooted: vlan-manager restarts, sees the interface is present and only re-applies routes/firewall rules.
+
+1. **Pick a quiet moment.** Check that no node is mid-onboarding: every app-pool node is `vlan-ready=true` and no job is `pending`/`processing`:
+   ```bash
+   kubectl get nodes -l app-pool=true -L vlan-ready
+   kubectl exec -n kube-system etcd-0 -- etcdctl get --prefix /vlan-config/ --print-value-only | jq -r .status | sort | uniq -c
+   ```
+   Pause autoscaling or planned node recycles until the upgrade is done. Upgrading during onboarding is safe, but a job the old controller was working on can take up to 15 minutes to be recovered (see [TROUBLESHOOTING #35](TROUBLESHOOTING.md#35-the-controller-logs-job-vlan-configid-is-processing-with-no-processing_at-claimed-by-a-controller-older-than-v103-)), and the script waits for the vlan-manager rollout, which includes those nodes.
+2. **Check out the new release and copy your config into it:**
+   ```bash
+   git fetch --tags && git checkout vX.Y.Z
+   cp /path/to/old/manifests/00-vlan-manager-configmap.yaml manifests/
+   cp /path/to/old/manifests/00-vlan-manager-secret.yaml manifests/
+   ```
+   Compare `00-vlan-manager-configmap.example.template.yaml` with your file for new keys. A key missing from your file keeps its default.
+3. **Re-run the script:** `cd manifests && ./00-Orchestration-script.sh`. It detects the existing deployment and, if anything fails, stops without tearing anything down. It re-applies the manifests (on a cluster migrated with `post-migration-consolidate.sh`, the `post-migration/` variants of the two controllers; etcd is left where it is) and recreates the scripts ConfigMap. Workloads whose scripts changed get a rolling restart at the end of the run (`vlan-ip-controller`, `vlan-config-controller`, then the `vlan-manager` DaemonSet one node at a time, which takes about a minute per node). The DaemonSet restart does not reboot nodes that already have their VLAN.
+4. **Verify:** all app-pool nodes are still `vlan-ready=true`, both `vlan-config-controller` pods are `Running`, and the boot IDs of existing nodes did not change (`kubectl get nodes -o custom-columns=NAME:.metadata.name,BOOT:.status.nodeInfo.bootID`, before and after).
+
+Releases up to v1.0.3 did not restart workloads when only scripts changed, and skipped the controllers entirely on migrated clusters. When upgrading **from** one of those, the new release's script handles it; nothing extra is needed.
 
 ---
 

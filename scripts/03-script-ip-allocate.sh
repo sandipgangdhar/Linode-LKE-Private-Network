@@ -59,6 +59,11 @@ API_ENDPOINT="http://vlan-ip-controller-service.kube-system.svc.cluster.local:80
 
 # Subnet is passed as the first argument
 SUBNET=$1
+# Optional (used by IP_ALLOCATOR=ipam, ignored otherwise): the requesting node's
+# Linode ID and name, so an external IPAM can bind the claim to that Linode and
+# return the same IP on every retry.
+REQ_LINODE_ID="${2:-}"
+REQ_NODE_NAME="${3:-}"
 
 # === Function to Log Events ===
 # This function logs events with timestamps for better traceability
@@ -119,7 +124,8 @@ while true; do
     # it exists to handle.
     RESPONSE=$(curl -s -w "%{http_code}" -o /tmp/response_body.txt -X POST "$API_ENDPOINT" \
         -H "Content-Type: application/json" \
-        -d "{\"subnet\": \"$SUBNET\"}") || true
+        -d "$(jq -nc --arg s "$SUBNET" --arg l "$REQ_LINODE_ID" --arg n "$REQ_NODE_NAME" \
+              '{subnet: $s} + (if $l != "" then {linode_id: $l} else {} end) + (if $n != "" then {node_name: $n} else {} end)')") || true
 
     HTTP_CODE="${RESPONSE: -3}"
     RESPONSE_BODY=$(cat /tmp/response_body.txt 2>/dev/null || echo "")
@@ -138,7 +144,7 @@ while true; do
             error "API endpoint not found. Service 'vlan-ip-controller-service' may not be running in namespace 'kube-system'."
             ;;
         400)
-            error "Bad request. The subnet format is incorrect."
+            error "Bad request (not retried): $RESPONSE_BODY"
             ;;
     esac
 

@@ -577,6 +577,331 @@ def reserved_set(ip_net: ipaddress.IPv4Network) -> set:
     return res
 
 
+
+# --------------------------------------------------------------------------------------
+# External IPAM backend (IP_ALLOCATOR=ipam)
+# -----------------------------------------
+# Optional. Instead of choosing an address itself, /allocate claims one from a VLAN
+# IPAM service (one per Linode account, shared by every cluster/host on the VLAN),
+# via its idempotent POST /api/v1/claim. This is what makes a VLAN shared by several
+# clusters safe without carving disjoint SUBNETs: each cluster's etcd only knows its
+# own allocations, the IPAM knows all of them.
+#
+#   IP_ALLOCATOR          "etcd" (default, historical behavior) or "ipam"
+#   IPAM_URL              e.g. http://10.0.0.5:8080 (reached over the cluster's VPC)
+#   IPAM_API_TOKEN        operator-role token (Secret)
+#   IPAM_NETWORK_LABEL    network label registered in the IPAM (default: VLAN_LABEL)
+#   IPAM_ACCOUNT          IPAM account name, if the IPAM serves more than one
+#   IPAM_TIMEOUT_SECONDS  per-request timeout (default 90; a claim scans Linode live)
+#
+# The claim key is "lke-<LKE_CLUSTER_ID>-<linode_id>": the same Linode always gets
+# the same IP back (a retried or restarted onboarding never takes a second one), and
+# a replacement node (same name, new Linode) gets its own. The claim is bound to the
+# Linode at creation, so the IPAM frees it when that Linode is deleted - this
+# project's reconciler does not release anything in this mode.
+# Failure mapping (03-script-ip-allocate.sh retries anything but 400/404): IPAM
+# unreachable / 5xx / approval pending -> 503; network not registered or bad token
+# -> 500 with the IPAM's own message; network full / conflict -> 409. No etcd
+# /vlan/ip key is written in this mode.
+# --------------------------------------------------------------------------------------
+import threading
+
+IPAM_CLAIM_LOCK = threading.Lock()
+
+
+def ip_allocator_mode() -> str:
+    return (os.getenv("IP_ALLOCATOR", "etcd") or "etcd").strip().lower()
+
+
+def ipam_claim_key(linode_id) -> str:
+    return f"lke-{os.getenv('LKE_CLUSTER_ID', '').strip() or 'unknown'}-{linode_id}"
+
+
+def ipam_network_label() -> str:
+    return os.getenv("IPAM_NETWORK_LABEL", "").strip() or os.getenv("VLAN_LABEL", "").strip()
+
+
+def ipam_headers() -> dict:
+    return {"Authorization": f"Bearer {os.getenv('IPAM_API_TOKEN', '').strip()}",
+            "Content-Type": "application/json"}
+
+
+def ipam_check_config():
+    """Returns an error string if IPAM mode is misconfigured, else None."""
+    missing = [k for k in ("IPAM_URL", "IPAM_API_TOKEN", "REGION", "LKE_CLUSTER_ID") if not os.getenv(k, "").strip()]
+    if not ipam_network_label():
+        missing.append("IPAM_NETWORK_LABEL (or VLAN_LABEL)")
+    if missing:
+        return "IP_ALLOCATOR=ipam but these are not set: " + ", ".join(missing)
+    return None
+
+
+def allocate_from_ipam(linode_id, node_name):
+    """Claim this node's VLAN IP from the external IPAM. Returns (flask_response, http_status)."""
+    err = ipam_check_config()
+    if err:
+        log("ERROR", err)
+        return jsonify({"error": err}), 500
+    try:
+        linode_id = int(str(linode_id).strip())
+    except (TypeError, ValueError):
+        msg = ("IP_ALLOCATOR=ipam needs the requesting node's linode_id (sent by "
+               "03-script-ip-allocate.sh from this release on); got none")
+        log("ERROR", msg)
+        return jsonify({"error": msg}), 400
+
+    key = ipam_claim_key(linode_id)
+    body = {
+        "vlan": ipam_network_label(),
+        "region": os.getenv("REGION", "").strip(),
+        "kind": "vlan",
+        "request_id": key,
+        "hostname": node_name or key,
+        "linode_id": linode_id,
+        "linode_label": node_name or str(linode_id),
+        "description": f"LKE cluster {os.getenv('LKE_CLUSTER_ID', '').strip()} node {node_name or linode_id} (vlan-ip-controller)",
+    }
+    if os.getenv("IPAM_ACCOUNT", "").strip():
+        body["account"] = os.getenv("IPAM_ACCOUNT", "").strip()
+    url = os.getenv("IPAM_URL", "").strip().rstrip("/") + "/api/v1/claim"
+    try:
+        timeout = int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90)
+    except ValueError:
+        timeout = 90
+
+    # One claim at a time per replica: each claim makes the IPAM scan the region's
+    # instances live, so a burst of parallel claims multiplies Linode API load.
+    with IPAM_CLAIM_LOCK:
+        try:
+            r = requests.post(url, json=body, headers=ipam_headers(), timeout=timeout)
+        except requests.RequestException as e:
+            log("ERROR", f"IPAM claim for {key}: IPAM unreachable at {url}: {e}")
+            return jsonify({"error": f"IPAM unreachable, retry later: {e}"}), 503
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    ipam_msg = data.get("error") or data.get("message") or (r.text or "")[:300]
+
+    if r.status_code == 202:
+        msg = (f"IPAM requires approval for network {body['vlan']} (request {data.get('request_id')}). "
+               "Use an operator-role token and a network without requires_approval.")
+        log("ERROR", f"IPAM claim for {key}: {msg}")
+        return jsonify({"error": msg}), 503
+    if r.status_code in (401, 403):
+        msg = f"IPAM rejected the token (HTTP {r.status_code}): {ipam_msg}. IPAM_API_TOKEN must be an operator-role token."
+        log("ERROR", f"IPAM claim for {key}: {msg}")
+        return jsonify({"error": msg}), 500
+    if r.status_code == 404:
+        msg = f"IPAM: {ipam_msg} (register network {body['vlan']} / {body['region']} in the IPAM)"
+        log("ERROR", f"IPAM claim for {key}: {msg}")
+        return jsonify({"error": msg}), 500
+    if r.status_code >= 500:
+        log("ERROR", f"IPAM claim for {key}: HTTP {r.status_code}: {ipam_msg}")
+        return jsonify({"error": f"IPAM error HTTP {r.status_code}, retry later: {ipam_msg}"}), 503
+    if r.status_code != 200:
+        log("ERROR", f"IPAM claim for {key} refused (HTTP {r.status_code}): {ipam_msg}")
+        return jsonify({"error": f"IPAM refused the claim (HTTP {r.status_code}): {ipam_msg}"}), 409
+
+    try:
+        iface = ipaddress.ip_interface(str(data.get("ipam_address") or "").strip())
+        if iface.network.prefixlen == iface.max_prefixlen:
+            raise ValueError("no prefix")
+    except ValueError:
+        msg = f"IPAM returned no usable ipam_address: {str(data)[:300]}"
+        log("ERROR", f"IPAM claim for {key}: {msg}")
+        return jsonify({"error": msg}), 503
+    bare, prefix = str(iface.ip), iface.network.prefixlen
+
+    wide_cidr = os.getenv("VLAN_CIDR", "").strip()
+    if wide_cidr:
+        try:
+            wide_net = ipaddress.ip_network(wide_cidr, strict=False)
+        except ValueError:
+            return jsonify({"error": "Invalid VLAN_CIDR env variable"}), 500
+        if iface.ip not in wide_net:
+            msg = f"IPAM returned {bare}, which is outside VLAN_CIDR {wide_cidr} - IPAM network and VLAN_CIDR disagree"
+            log("ERROR", msg)
+            return jsonify({"error": msg}), 500
+
+    log("INFO", f"SUCCESS: IPAM {'claimed' if data.get('created', True) else 'returned existing claim'} "
+               f"{bare}/{prefix} for Linode {linode_id} ({node_name or '-'}), key {key}, live check: {data.get('live_check', '-')}")
+    return jsonify({"allocated_ip": f"{bare}/{prefix}", "ip": bare, "cidr": f"/{prefix}", "source": "ipam"}), 200
+
+
+# --------------------------------------------------------------------------------------
+# IPAM release backstop (POST /api/v1/ipam/reconcile, called by 11-vlan-ip-reconciler.sh)
+# ----------------------------------------------------------------------------------
+# The IPAM frees a node's claim itself when Linode reports the node's deletion. This is
+# the second, independent path, so a missed or delayed event can never leak an address:
+# every claim THIS cluster made (request_id "lke-<LKE_CLUSTER_ID>-<linode_id>") whose
+# Linode answers a definite 404 is released - but only after it has looked gone on two
+# runs at least min_confirm_age_seconds apart (first-seen time in etcd, like the etcd-mode
+# reconciler), and never more than max_release per run. Anything that is not a clean 404
+# (401/403/5xx/timeout) counts as "unknown" and is never released. Claims of other
+# clusters/hosts on the same network are never touched.
+# --------------------------------------------------------------------------------------
+IPAM_CANDIDATE_PREFIX = "/vlan-ip-reconciler/ipam-candidate/"
+IPAM_RECONCILE_LOCK = threading.Lock()
+
+
+def _ipam_get(path):
+    r = requests.get(os.getenv("IPAM_URL", "").strip().rstrip("/") + path, headers=ipam_headers(),
+                     timeout=int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90))
+    if r.status_code != 200:
+        raise RuntimeError(f"IPAM GET {path} -> HTTP {r.status_code}: {(r.text or '')[:200]}")
+    return r.json()
+
+
+def linode_instance_state(linode_id, token):
+    """'present', 'gone' (a definite 404) or 'unknown' (anything else - never acted on)."""
+    try:
+        r = requests.get(f"https://api.linode.com/v4/linode/instances/{int(linode_id)}",
+                         headers={"Authorization": f"Bearer {token}"}, timeout=15)
+    except requests.RequestException:
+        return "unknown"
+    if r.status_code == 200:
+        return "present"
+    if r.status_code == 404:
+        return "gone"
+    return "unknown"
+
+
+def ipam_reconcile(min_age, max_release, dry_run=False):
+    err = ipam_check_config()
+    if err:
+        return {"error": err}, 500
+    token = os.getenv("LINODE_TOKEN", "").strip() or fetch_linode_token()
+    if not token:
+        return {"error": "No Linode API token available to verify instances"}, 500
+    label, region = ipam_network_label(), os.getenv("REGION", "").strip()
+    account = os.getenv("IPAM_ACCOUNT", "").strip() or "default"
+    prefix = f"lke-{os.getenv('LKE_CLUSTER_ID', '').strip()}-"
+    try:
+        nets = [v for v in _ipam_get("/api/vlans") if v.get("label") == label and v.get("region") == region
+                and (v.get("account") or "default") == account and (v.get("kind") or "vlan") == "vlan"]
+        if len(nets) != 1:
+            return {"error": f"IPAM network {label} / {region} / {account}: found {len(nets)}, expected 1"}, 500
+        claims = [i for i in _ipam_get(f"/api/vlans/{nets[0]['id']}").get("ips", [])
+                  if str(i.get("request_id") or "").startswith(prefix)]
+    except (requests.RequestException, RuntimeError, ValueError) as e:
+        log("ERROR", f"IPAM reconcile: cannot read claims from the IPAM: {e}")
+        return {"error": f"IPAM unreachable or unreadable: {e}"}, 503
+
+    etcd = get_etcd_connection()
+    seen = {meta.key.decode()[len(IPAM_CANDIDATE_PREFIX):]: v.decode()
+            for v, meta in etcd.get_prefix(IPAM_CANDIDATE_PREFIX)}
+    now_ts = int(time.time())
+    out = {"claims": len(claims), "present": 0, "unknown": [], "candidates": [], "released": [],
+           "release_failed": [], "dry_run": bool(dry_run)}
+    confirmed, still = [], set()
+    for c in claims:
+        rid = c["request_id"]
+        lid = c.get("linode_id") or rid[len(prefix):]
+        state = linode_instance_state(lid, token) if str(lid).isdigit() else "unknown"
+        if state == "present":
+            out["present"] += 1
+            continue
+        if state == "unknown":
+            out["unknown"].append(rid)
+            still.add(rid)          # keep its first-seen time; decide on a later run
+            continue
+        still.add(rid)
+        first = seen.get(rid)
+        if not (first or "").isdigit():
+            if not dry_run:
+                etcd.transaction(compare=[], success=[etcd.transactions.put(IPAM_CANDIDATE_PREFIX + rid, str(now_ts))],
+                                 failure=[])
+            out["candidates"].append({"request_id": rid, "address": c.get("address"), "age": 0})
+            log("INFO", f"IPAM reconcile: Linode {lid} ({rid}, {c.get('address')}) is gone - first sighting, "
+                        f"will release after {min_age}s if still gone.")
+            continue
+        age = now_ts - int(first)
+        if age >= min_age:
+            confirmed.append(c)
+        else:
+            out["candidates"].append({"request_id": rid, "address": c.get("address"), "age": age})
+    for rid in set(seen) - still:   # came back, or released elsewhere (normally by the IPAM's own events)
+        if not dry_run:
+            etcd.delete(IPAM_CANDIDATE_PREFIX + rid)
+
+    if len(confirmed) > max_release:
+        log("WARN", f"IPAM reconcile: {len(confirmed)} claims confirmed gone - above the safety cap of "
+                    f"{max_release}. Releasing none; investigate.")
+        out["capped"] = len(confirmed)
+        return out, 200
+    for c in confirmed:
+        rid = c["request_id"]
+        if dry_run:
+            out["released"].append({"request_id": rid, "address": c.get("address"), "dry_run": True})
+            continue
+        params = {"vlan": label, "region": region, "request_id": rid, "kind": "vlan"}
+        if os.getenv("IPAM_ACCOUNT", "").strip():
+            params["account"] = os.getenv("IPAM_ACCOUNT", "").strip()
+        try:
+            r = requests.delete(os.getenv("IPAM_URL", "").strip().rstrip("/") + "/api/v1/claim", params=params,
+                                headers=ipam_headers(), timeout=int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90))
+            ok = r.status_code == 200
+        except requests.RequestException as e:
+            ok, r = False, None
+            log("ERROR", f"IPAM reconcile: release of {rid} failed: {e}")
+        if ok:
+            etcd.delete(IPAM_CANDIDATE_PREFIX + rid)
+            out["released"].append({"request_id": rid, "address": c.get("address")})
+            log("INFO", f"IPAM reconcile: released {c.get('address')} ({rid}) - its Linode is gone.")
+        else:
+            out["release_failed"].append(rid)
+            if r is not None:
+                log("ERROR", f"IPAM reconcile: release of {rid} -> HTTP {r.status_code}: {(r.text or '')[:200]}")
+    return out, 200
+
+
+@app.route("/api/v1/ipam/reconcile", methods=["POST"])
+def ipam_reconcile_route():
+    if ip_allocator_mode() != "ipam":
+        return jsonify({"error": "IP_ALLOCATOR is not ipam"}), 409
+    data = request.get_json(silent=True) or {}
+    try:
+        min_age = int(data.get("min_confirm_age_seconds", 900))
+        max_release = int(data.get("max_release", 20))
+    except (TypeError, ValueError):
+        return jsonify({"error": "min_confirm_age_seconds and max_release must be integers"}), 400
+    if not IPAM_RECONCILE_LOCK.acquire(blocking=False):
+        return jsonify({"error": "an IPAM reconcile pass is already running"}), 409
+    try:
+        body, code = ipam_reconcile(min_age, max_release, bool(data.get("dry_run")))
+    except Exception as e:  # noqa: BLE001 - etcd/unexpected: report, never half-act silently
+        log("ERROR", f"IPAM reconcile failed: {e}")
+        body, code = {"error": str(e)}, 500
+    finally:
+        IPAM_RECONCILE_LOCK.release()
+    return jsonify(body), code
+
+
+def ipam_startup_check():
+    """Log (never fail) whether the IPAM is reachable and the token's role, at startup."""
+    if ip_allocator_mode() != "ipam":
+        return
+    err = ipam_check_config()
+    if err:
+        log("ERROR", err)
+        return
+    url = os.getenv("IPAM_URL", "").strip().rstrip("/") + "/api/me"
+    try:
+        r = requests.get(url, headers=ipam_headers(), timeout=15)
+        role = (r.json() or {}).get("role") if r.status_code == 200 else None
+    except Exception as e:  # noqa: BLE001 - diagnostics only
+        log("WARN", f"IP_ALLOCATOR=ipam: IPAM not reachable at {url} yet ({e}); allocations return 503 until it is.")
+        return
+    if r.status_code != 200:
+        log("WARN", f"IP_ALLOCATOR=ipam: IPAM at {url} answered HTTP {r.status_code} - check IPAM_API_TOKEN.")
+    elif role not in ("operator", "admin"):
+        log("WARN", f"IP_ALLOCATOR=ipam: token role is '{role}', claims will need approval - use an operator token.")
+    else:
+        log("INFO", f"IP_ALLOCATOR=ipam: IPAM reachable at {os.getenv('IPAM_URL', '').strip()}, token role '{role}', network {ipam_network_label()}.")
+
 # --------------------------------------------------------------------------------------
 # POST /allocate
 # --------------
@@ -656,6 +981,9 @@ def allocate_ip():
         if not REGION:
             log("ERROR", "REGION not provided")
             return jsonify({"error": "Region not provided"}), 400
+
+        if ip_allocator_mode() == "ipam":
+            return allocate_from_ipam(data.get("linode_id"), (data.get("node_name") or "").strip())
 
         try:
             ip_net = ipaddress.ip_network(subnet, strict=False)
@@ -864,6 +1192,12 @@ def release_ip():
             return jsonify({"error": "Invalid SUBNET env variable"}), 500
 
         bare = normalize_ip(ip_address)
+
+        if ip_allocator_mode() == "ipam":
+            msg = (f"IP_ALLOCATOR=ipam: {bare} is managed by the external IPAM (freed there when its "
+                   "Linode is deleted, or released in the IPAM directly) - nothing to release here.")
+            log("WARN", msg)
+            return jsonify({"error": msg}), 409
 
         # reserved protection
         if bare in reserved_set(ip_net):
@@ -1106,6 +1440,7 @@ def refresh_detail(job_name):
 
 if __name__ == "__main__":
     validate_environment()
+    ipam_startup_check()
     log("INFO", f"Starting vlan-ip-controller on 0.0.0.0:8080 (log_level={os.getenv('LOG_LEVEL', 'INFO').strip().upper()})")
     # threaded=True: without this, Werkzeug's dev server handles one request
     # at a time. /allocate can legitimately block for 1-3+ minutes on a cold

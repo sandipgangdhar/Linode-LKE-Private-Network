@@ -1724,6 +1724,55 @@ clear_scale_down_disabled() {
     kubectl annotate node "$NODE_NAME" cluster-autoscaler.kubernetes.io/scale-down-disabled- 2>/dev/null || true
 }
 
+# === Wait for Cluster API to finish provisioning this node ===
+# LKE Enterprise manages nodes through Cluster API. A new node registers with
+# the taint node.cluster.x-k8s.io/uninitialized; Cluster API removes it once it
+# has linked the node to its Machine (normally within seconds). Found live
+# (LKE-E autoscaler scale-up of 6 nodes): when that link was slow and this
+# script powered the node off first, Cluster API never linked it - the node
+# kept the taint forever (no workload could schedule there), LKE's pool showed
+# it not_ready with no instance, and the autoscaler counted it unregistered.
+# Every node that was linked before its shutdown was fine.
+# So: before any path that powers this node off, wait until the taint is gone.
+# Only for nodes not yet vlan-ready (an onboarded node is never held up), and a
+# no-op where the taint never appears (LKE Standard, or already linked).
+CAPI_UNINITIALIZED_TAINT="node.cluster.x-k8s.io/uninitialized"
+CAPI_LINK_POLL_SECONDS="${CAPI_LINK_POLL_SECONDS:-10}"
+CAPI_LINK_WARN_SECONDS="${CAPI_LINK_WARN_SECONDS:-600}"
+
+node_awaiting_cluster_api_link() {
+    local node_json
+    if ! node_json="$(kubectl get node "$NODE_NAME" -o json 2>/dev/null)"; then
+        return 2
+    fi
+    jq -e --arg t "$CAPI_UNINITIALIZED_TAINT" \
+        '((.metadata.labels["vlan-ready"] // "") != "true") and ([.spec.taints[]?.key] | index($t) != null)' \
+        <<<"$node_json" >/dev/null 2>&1
+}
+
+wait_for_cluster_api_node_link() {
+    local waited=0 rc
+    while true; do
+        rc=0
+        node_awaiting_cluster_api_link || rc=$?
+        if [[ "$rc" -eq 1 ]]; then
+            if (( waited > 0 )); then
+                log INFO "Cluster API has finished provisioning node '$NODE_NAME' (after ${waited}s) - continuing."
+            fi
+            return 0
+        fi
+        if [[ "$rc" -eq 2 ]]; then
+            log WARN "Could not read node '$NODE_NAME' to check for the ${CAPI_UNINITIALIZED_TAINT} taint - retrying."
+        elif (( waited == 0 )); then
+            log INFO "Node '$NODE_NAME' still has the ${CAPI_UNINITIALIZED_TAINT} taint (Cluster API has not finished provisioning it) - waiting before any shutdown."
+        elif (( waited % CAPI_LINK_WARN_SECONDS == 0 )); then
+            log WARN "Node '$NODE_NAME' still has the ${CAPI_UNINITIALIZED_TAINT} taint after ${waited}s - not powering it off while Cluster API is provisioning it. See docs/TROUBLESHOOTING.md #36."
+        fi
+        sleep "$CAPI_LINK_POLL_SECONDS"
+        waited=$(( waited + CAPI_LINK_POLL_SECONDS ))
+    done
+}
+
 # === In-flight job guard ===
 # If this node already has a pending/processing /vlan-config job, never
 # start a second change (that would allocate a second VLAN IP and overwrite
@@ -1954,6 +2003,9 @@ if [[ "$ENABLE_NAT_FLEET_LC" == "true" ]]; then
     fi
 fi
 
+# === Cluster API provisioning guard (see wait_for_cluster_api_node_link) ===
+wait_for_cluster_api_node_link
+
 # === In-flight job guard (see run_in_flight_job_guard) ===
 run_in_flight_job_guard
 
@@ -2107,7 +2159,7 @@ while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
     # $IP_ADDRESS1) is what lets us actually print the real reason below
     # instead of just "failed, retrying" - see docs/TROUBLESHOOTING.md.
     set +e
-    IP_ADDRESS1=$(/tmp/03-script-ip-allocate.sh "$SUBNET" 2>"$IP_ALLOCATE_ERR_FILE")
+    IP_ADDRESS1=$(/tmp/03-script-ip-allocate.sh "$SUBNET" "$LINODE_ID" "$NODE_NAME" 2>"$IP_ALLOCATE_ERR_FILE")
     STATUS=$?
     set -e
 
