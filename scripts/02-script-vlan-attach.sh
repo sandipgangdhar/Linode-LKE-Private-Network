@@ -547,8 +547,30 @@ serialized_shutdown() {
   # ------------------------------------------------------------
   if [[ "$goto_shutdown" == "false" ]]; then
     local ACQUIRED=false
+    local REBOOT_LOCK_TTL=900
     while [[ "$ACQUIRED" != "true" ]]; do
       log INFO "Attempting atomic lock via etcd transaction..."
+
+      # Lease-backed lock: if this node dies or is deleted after taking the lock, instead of
+      # clearing it itself on its next boot (see the reboot-lock cleanup near the end of this
+      # script), the lock used to stay forever and block every later critical-node shutdown.
+      # The lease makes it expire after REBOOT_LOCK_TTL seconds. Same fix as the controller's
+      # leader lock; ported from a production deployment, where it has run since
+      # 2026-09-29 after a real orphaned-lock incident. The quorum checks around this lock,
+      # not the lock itself, are what keep etcd safe if a reboot outlasts the TTL.
+      # 900s, not production's 300s: a live attach cycle on an etcd node took ~6.5 min from lock
+      # to Ready, so a 300s lock expired before the node was back. The controller still deletes
+      # the lock as soon as the job completes; the TTL only bounds an orphaned lock.
+      local LEASE_RESP LEASE_ID
+      LEASE_RESP="$(curl -s -X POST "${ETCD_PRIMARY}/v3/lease/grant" \
+        -H "Content-Type: application/json" \
+        -d "{\"TTL\": ${REBOOT_LOCK_TTL}}")" || LEASE_RESP=""
+      LEASE_ID="$(echo "$LEASE_RESP" | jq -r '.ID // empty' 2>/dev/null)" || LEASE_ID=""
+      if [[ ! "$LEASE_ID" =~ ^[0-9]+$ ]]; then
+        log WARN "Failed to grant an etcd lease for the reboot lock (TTL=${REBOOT_LOCK_TTL}s). Retrying..."
+        sleep 5
+        continue
+      fi
 
       local TXN_PAYLOAD
       TXN_PAYLOAD=$(cat <<EOF
@@ -562,7 +584,7 @@ serialized_shutdown() {
     }
   ],
   "success": [
-    { "requestPut": { "key": "${BASE64_KEY}", "value": "${BASE64_NODE}" } }
+    { "requestPut": { "key": "${BASE64_KEY}", "value": "${BASE64_NODE}", "lease": ${LEASE_ID} } }
   ],
   "failure": [
     { "requestRange": { "key": "${BASE64_KEY}" } }

@@ -501,6 +501,8 @@ If one node already completed (config updated and node back) but the **other nod
 
 **Fix: delete the reboot lock in etcd.** Then the next critical node can acquire the lock and proceed.
 
+Since `v1.0.6` the lock is bound to a 900-second etcd lease, so an orphaned lock (its node died or was deleted) clears itself within 15 minutes. Deleting it by hand is only needed to proceed sooner.
+
 ```bash
 kubectl exec -n kube-system etcd-0 -- env ETCDCTL_API=3 etcdctl --endpoints=http://127.0.0.1:2379 del /coredns-reboot-lock
 ```

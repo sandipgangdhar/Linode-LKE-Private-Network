@@ -685,6 +685,27 @@ def ipam_url_problem(url):
     return None
 
 
+def ipam_interface_prefix():
+    """IPAM_INTERFACE_PREFIX (optional, e.g. "23"): the prefix length configured on the node's VLAN
+    interface instead of the IPAM network's own. The IPAM's address is kept; only the prefix changes.
+    For clusters whose existing nodes use a narrower block than the IPAM network (e.g. /23 nodes on a
+    /12 Tether network, with ROUTE_LIST sending the rest of the /12 via a gateway): with the IPAM's /12
+    a new node would treat the whole /12 as directly reachable, so its replies to /23 nodes would skip
+    the gateway their requests came through (asymmetric routing), and its connected /12 would overlap
+    ROUTE_LIST's /12 entry. Unset = the IPAM's prefix. Returns None (unset), the int, or -1 (invalid)."""
+    raw = os.getenv("IPAM_INTERFACE_PREFIX", "").strip().lstrip("/")
+    if not raw:
+        return None
+    return int(raw) if raw.isdigit() else -1
+
+
+def ipam_interface_prefix_problem():
+    p = ipam_interface_prefix()
+    if p is not None and not 8 <= p <= 30:
+        return 'IPAM_INTERFACE_PREFIX must be a prefix length between 8 and 30 (e.g. "23")'
+    return None
+
+
 def ipam_check_config():
     """Returns an error string if IPAM mode is misconfigured, else None."""
     missing = [k for k in ("IPAM_URL", "IPAM_API_TOKEN", "REGION", "LKE_CLUSTER_ID") if not os.getenv(k, "").strip()]
@@ -696,6 +717,8 @@ def ipam_check_config():
         problem = ipam_url_problem(url)
         if problem:
             return "IPAM_URL: " + problem
+    if ipam_interface_prefix_problem():
+        return ipam_interface_prefix_problem()
     fp = ipam_tls_fingerprint()
     if fp and (len(fp) != 64 or any(c not in "0123456789abcdef" for c in fp)):
         return "IPAM_TLS_FINGERPRINT must be sha256:<64 hex digits>, as printed by `python3 -m ipam tls-cert`"
@@ -863,6 +886,19 @@ def allocate_from_ipam(linode_id, node_name):
         log("ERROR", f"IPAM claim for {key}: {msg}")
         return jsonify({"error": msg}), 503
     bare, prefix = str(iface.ip), iface.network.prefixlen
+
+    override = ipam_interface_prefix()
+    if override is not None:
+        problem = ipam_interface_prefix_problem()
+        if not problem and override < prefix:
+            problem = (f"IPAM_INTERFACE_PREFIX /{override} is wider than the IPAM network's own /{prefix} "
+                       f"({bare}/{prefix}) - it may only narrow the prefix")
+        if problem:
+            log("ERROR", f"IPAM claim for {key}: {problem}")
+            return jsonify({"error": problem}), 500
+        if override != prefix:
+            log("INFO", f"IPAM returned {bare}/{prefix}; configuring /{override} on the interface (IPAM_INTERFACE_PREFIX)")
+        prefix = override
 
     wide_cidr = os.getenv("VLAN_CIDR", "").strip()
     if wide_cidr:

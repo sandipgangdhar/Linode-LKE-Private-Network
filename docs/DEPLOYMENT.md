@@ -581,12 +581,21 @@ A replacement node (recycle, autoscaler) is a new Linode, so it claims a new key
 4. **Existing nodes:** run an IPAM sync with "import untracked" before switching, so addresses already attached are recorded. The IPAM's live check avoids them regardless.
 5. **Release on delete must stay on** in the IPAM (`IPAM_RELEASE_ON_DELETE=1`, its default). Do not mark LKE node IPs sticky: a replacement node has a new name, so a held sticky IP would never be reused.
 
-**Configuration** (ConfigMap): `IP_ALLOCATOR: "ipam"`, `IPAM_URL` (one address or an ordered list), `IPAM_TLS_FINGERPRINT` (with an `https://` address whose certificate is self-signed), optional `IPAM_NETWORK_LABEL`, `IPAM_ACCOUNT`, `IPAM_TIMEOUT_SECONDS`. Re-run `./00-Orchestration-script.sh`: it applies the IPAM Secret and restarts `vlan-ip-controller`, nothing else. Its log then shows one line per address: `IP_ALLOCATOR=ipam: IPAM reachable at <url>, token role 'operator'`, or `not reachable at <url> from here` (expected for the VLAN address before migration). To check at any time: `kubectl exec -n kube-system deploy/vlan-ip-controller -- curl -s localhost:8080/api/v1/ipam/paths`.
+**Configuration** (ConfigMap): `IP_ALLOCATOR: "ipam"`, `IPAM_URL` (one address or an ordered list), `IPAM_TLS_FINGERPRINT` (with an `https://` address whose certificate is self-signed), optional `IPAM_NETWORK_LABEL`, `IPAM_ACCOUNT`, `IPAM_TIMEOUT_SECONDS`, `IPAM_INTERFACE_PREFIX`. Re-run `./00-Orchestration-script.sh`: it applies the IPAM Secret and restarts `vlan-ip-controller`, nothing else. Its log then shows one line per address: `IP_ALLOCATOR=ipam: IPAM reachable at <url>, token role 'operator'`, or `not reachable at <url> from here` (expected for the VLAN address before migration). To check at any time: `kubectl exec -n kube-system deploy/vlan-ip-controller -- curl -s localhost:8080/api/v1/ipam/paths`.
 
 **What changes in this mode**
 
 - `SUBNET` is no longer the allocation pool; the IPAM network is. To keep part of the VLAN out of LKE's hands, reserve it in the IPAM. If `VLAN_CIDR` is set, an IP outside it is refused.
-- The node's VLAN prefix comes from the IPAM network's CIDR.
+- The node's VLAN prefix comes from the IPAM network's CIDR, unless `IPAM_INTERFACE_PREFIX` is set (see below).
+
+**Existing nodes on a smaller block than the IPAM network (`IPAM_INTERFACE_PREFIX`)**
+
+A cluster that has run with the etcd allocator has nodes on `SUBNET`'s prefix, for example `10.32.10.x/23`, often with a `ROUTE_LIST` entry sending the rest of a wider block (say `10.32.0.0/12`) to a gateway. If the IPAM network is that whole `/12`, a new node would get e.g. `10.32.0.5/12` and treat the entire `/12` as directly reachable:
+
+- an old node reaches it through the gateway (it is outside the old node's `/23`), but the new node answers directly (the old node is inside its `/12`). Requests and replies take different paths, which a stateful gateway or firewall drops;
+- the new node's own `/12` also overlaps the `ROUTE_LIST` entry for the same `/12`.
+
+Set `IPAM_INTERFACE_PREFIX: "23"` (the existing nodes' prefix). The new node then gets `10.32.0.5/23`: the IPAM's address with the old nodes' prefix. Traffic between an old and a new node goes through the gateway in both directions, the way traffic between any two `/23` blocks of the `/12` already does, and the node's `/23` is narrower than the `ROUTE_LIST` `/12`, exactly as on the old nodes. The gateway itself must be reachable from the node: routes are added with `onlink`, so it does not have to be inside the node's `/23`. The setting may only narrow the IPAM's prefix; a wider one is refused.
 - No `/vlan/ip/` etcd keys are written and `/release` refuses. `vlan-ip-reconciler` runs the duplicate check and the release backstop above, never the etcd orphan logic. `/vlan/ip/` keys left from before the switch are ignored (harmless; delete them if you want a clean etcd).
 - IPAM unreachable or erroring: `/allocate` returns 503 and new nodes wait (never powered off without an IP). Onboarded nodes are unaffected; the IPAM is never in the data path.
 - Claims are serialized per `vlan-ip-controller` replica (each makes the IPAM scan the region live): roughly 10-20 s per new node per replica, depending on the account's size.

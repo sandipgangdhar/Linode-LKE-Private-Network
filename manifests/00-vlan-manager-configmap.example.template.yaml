@@ -103,6 +103,13 @@
 # 36. IPAM_NETWORK_LABEL - Optional. Network label registered in the IPAM (default VLAN_LABEL).
 # 37. IPAM_ACCOUNT       - Optional. IPAM account name, if the IPAM serves several accounts.
 # 38. IPAM_TIMEOUT_SECONDS - Optional. Per-claim timeout (default 90).
+# 39. IPAM_INTERFACE_PREFIX - Optional, e.g. "23". Prefix length configured on the node's VLAN
+#                          interface instead of the IPAM network's own (the IPAM's address is kept).
+#                          For clusters whose nodes use a smaller block than the IPAM network, e.g.
+#                          /23 nodes on a /12 IPAM network with ROUTE_LIST sending the rest of the /12
+#                          to a gateway: with the IPAM's /12 a new node would answer /23 nodes directly
+#                          while their traffic to it goes through the gateway. May only narrow the
+#                          IPAM's prefix. Unset = the IPAM's prefix.
 #
 # Logging (applies to all six components - vlan-manager, vlan-ip-controller,
 # vlan-ip-initializer, vlan-config-controller, vlan-ip-reconciler; etcd has
@@ -366,6 +373,7 @@ data:
   # IPAM_URL: "http://10.60.0.2:8080,https://203.0.113.10"   # VLAN first, then install-window path
   # IPAM_TLS_FINGERPRINT: "sha256:<64 hex>"                   # needed for a self-signed https:// address
   # IPAM_NETWORK_LABEL: ""   # default: VLAN_LABEL
+  # IPAM_INTERFACE_PREFIX: "23"   # optional: interface prefix instead of the IPAM network's (see 39.)
 
   # Linode Region Name
   REGION: "gb-lon"

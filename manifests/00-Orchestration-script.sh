@@ -1868,8 +1868,6 @@ if [[ "$VLAN_IP_CONTROLLER_HEALTHY" != "true" ]]; then
     exit 1
 fi
 
-report_ipam_install_path
-
 # === Step 7: Install Kyverno + Apply VLAN-ready Policy ===
 ENABLE_KYVERNO="$(get_cm_value ENABLE_KYVERNO | tr '[:upper:]' '[:lower:]')"
 if [[ "${ENABLE_KYVERNO}" == "true" ]]; then
@@ -1946,6 +1944,10 @@ else
 fi
 
 roll_workloads_on_script_change
+# After the roll, not before: when an existing cluster switches IP_ALLOCATOR (etcd -> ipam), the
+# vlan-ip-controller pods only pick the new ConfigMap up in the roll above. Asked earlier, the old
+# pods (still etcd mode) refuse /api/v1/ipam/paths and the report warned for nothing (seen live).
+report_ipam_install_path
 echo "Orchestration Complete! VLAN Manager is fully operational."
 DEPLOYMENT_SUCCESS="true"
 exit 0
