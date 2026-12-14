@@ -288,6 +288,12 @@ spec:
                   name: vlan-manager-config
                   key: NAT_GATEWAY_IP
                   optional: true
+            - name: NAT_GATEWAY_LIVE_NODES
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: NAT_GATEWAY_LIVE_NODES
+                  optional: true
 
             # === NAT Fleet (HA/ECMP egress via a linode-nat-gateway fleet,
             # driven by the nat-fleet-agent sidecar container below) ===

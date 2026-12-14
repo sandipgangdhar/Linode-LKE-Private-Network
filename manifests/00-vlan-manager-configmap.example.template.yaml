@@ -110,6 +110,12 @@
 #                          to a gateway: with the IPAM's /12 a new node would answer /23 nodes directly
 #                          while their traffic to it goes through the gateway. May only narrow the
 #                          IPAM's prefix. Unset = the IPAM's prefix.
+# 40. NAT_GATEWAY_LIVE_NODES - Optional, with ENABLE_NAT_GATEWAY="true". "switch" (default) moves
+#                          every node's default route to NAT_GATEWAY_IP whenever vlan-manager starts,
+#                          including nodes already running workloads (their outbound flows change
+#                          source and break). "skip" moves it only when that is safe: the node booted
+#                          less than 5 minutes ago, runs no non-DaemonSet pod, or already goes via
+#                          the gateway. Other nodes keep their route (WARN logged) until they reboot.
 #
 # Logging (applies to all six components - vlan-manager, vlan-ip-controller,
 # vlan-ip-initializer, vlan-config-controller, vlan-ip-reconciler; etcd has
@@ -248,6 +254,7 @@ data:
 
   # Required only if ENABLE_NAT_GATEWAY is "true".
   NAT_GATEWAY_IP: ""
+  # NAT_GATEWAY_LIVE_NODES: "skip"   # optional: never move a busy node's default route (see 40.)
 
   # ==========================
   # NAT Fleet (HA/ECMP egress via a linode-nat-gateway fleet)

@@ -1114,6 +1114,57 @@ harden_vlan_interface_ipv6() {
 # line looked correct and `ip route show` even displayed the right-looking
 # result, but `ip route get <target>` (what actually matters) kept resolving
 # via the node's untouched original default the entire time.
+# Keep the Linode metadata service (169.254.169.254, link-local) off the NAT gateway. With the default
+# route via a VLAN gateway, metadata requests go to that gateway, which cannot answer for this
+# instance. LKE's CSI node plugin needs the metadata service when it starts: without it, it
+# crash-loops and no volume can attach or detach on the node (seen live: an etcd member whose
+# volume never unmounted). Pin it via the node's own public gateway: from a non-VLAN default route
+# still in the table, else (the default was already replaced, e.g. by an older sidecar) from the
+# Linode API. Never fatal.
+ensure_metadata_route() {
+    local vlan_iface=$1 dev="" gw="" ips pub
+    if ! ip route get 169.254.169.254 2>/dev/null | grep -q " dev ${vlan_iface}"; then
+        return 0
+    fi
+    read -r dev gw < <(ip -4 route show default 2>/dev/null | awk -v v="$vlan_iface" '{d="";g="";for(i=1;i<=NF;i++){if($i=="dev")d=$(i+1);if($i=="via")g=$(i+1)} if(d!="" && d!=v && g!=""){print d, g; exit}}') || true
+    if [[ -z "$gw" && -n "${LINODE_ID:-}" ]]; then
+        ips="$(linode_api GET "/linode/instances/${LINODE_ID}/ips" 2>/dev/null)" || ips=""
+        gw="$(jq -r '.ipv4.public[0].gateway // empty' <<<"$ips" 2>/dev/null)" || gw=""
+        pub="$(jq -r '.ipv4.public[0].address // empty' <<<"$ips" 2>/dev/null)" || pub=""
+        [[ -n "$pub" ]] && dev="$(ip -4 -o addr show 2>/dev/null | awk -v a="$pub" '{split($4,x,"/"); if (x[1]==a) {print $2; exit}}')"
+    fi
+    if [[ -z "$gw" || -z "$dev" ]]; then
+        log WARN "Metadata service 169.254.169.254 routes via the VLAN gateway and the public gateway could not be determined - LKE's CSI node plugin will fail if it restarts on this node."
+        return 0
+    fi
+    if ip route replace 169.254.169.254/32 via "$gw" dev "$dev" 2>/dev/null; then
+        log INFO "Pinned the metadata service 169.254.169.254 via the public gateway $gw dev $dev (kept off the NAT gateway)."
+    else
+        log WARN "Could not pin 169.254.169.254 via $gw dev $dev."
+    fi
+}
+
+# NAT_GATEWAY_LIVE_NODES=skip: never move the default route of a node that is already carrying
+# workloads, because changing it changes the source of every outbound flow on the node and breaks
+# established connections. Switching is "safe" when the effective default already goes via the NAT
+# gateway (no traffic change), when the node booted less than NAT_GATEWAY_SAFE_UPTIME_SECONDS ago
+# (every flow on it is new), or when no non-DaemonSet pod runs on it. Returns 0 = safe, 1 = not safe.
+# Unknown (kubectl failed) counts as not safe.
+nat_gateway_switch_is_safe() {
+    local vlan_iface=$1 uptime_s busy
+    if ip route get 1.1.1.1 2>/dev/null | grep -q " via ${NAT_GATEWAY_IP} dev ${vlan_iface}"; then
+        return 0
+    fi
+    uptime_s="$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 999999)"
+    if [[ "${uptime_s:-999999}" -lt "${NAT_GATEWAY_SAFE_UPTIME_SECONDS:-300}" ]]; then
+        return 0
+    fi
+    busy="$(kubectl get pods -A --field-selector "spec.nodeName=${NODE_NAME}" -o json 2>/dev/null \
+        | jq '[.items[] | select(((.metadata.ownerReferences // []) | map(.kind) | index("DaemonSet")) == null)
+               | select(.status.phase != "Succeeded" and .status.phase != "Failed")] | length' 2>/dev/null)" || busy=""
+    [[ "$busy" == "0" ]]
+}
+
 push_nat_gateway_route() {
     local ENABLE_NAT_GATEWAY_LC
     ENABLE_NAT_GATEWAY_LC="$(echo "${ENABLE_NAT_GATEWAY:-false}" | tr '[:upper:]' '[:lower:]')"
@@ -1141,6 +1192,14 @@ push_nat_gateway_route() {
         sleep infinity
     fi
 
+    # Before the default route can move (and on nodes where something else already moved it).
+    ensure_metadata_route "$VLAN_INTERFACE"
+    local LIVE_POLICY
+    LIVE_POLICY="$(echo "${NAT_GATEWAY_LIVE_NODES:-switch}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$LIVE_POLICY" == "skip" ]] && ! nat_gateway_switch_is_safe "$VLAN_INTERFACE"; then
+        log WARN "NAT_GATEWAY_LIVE_NODES=skip: node ${NODE_NAME} carries workload pods and booted more than ${NAT_GATEWAY_SAFE_UPTIME_SECONDS:-300}s ago (or that could not be checked) - NOT moving its default route to ${NAT_GATEWAY_IP}. It switches on its next reboot, or recycle the node."
+        return 0
+    fi
     while read -r EXIST_DEV EXIST_GW; do
         [[ -z "$EXIST_DEV" || "$EXIST_DEV" == "$VLAN_INTERFACE" ]] && continue
         log INFO "Demoting existing default route via $EXIST_GW dev $EXIST_DEV to metric $NAT_GATEWAY_OLD_DEFAULT_METRIC so the NAT gateway default (metric $NAT_GATEWAY_METRIC) takes priority..."
@@ -1156,6 +1215,7 @@ push_nat_gateway_route() {
     ADD_STATUS=$?
     set -e
 
+    ensure_metadata_route "$VLAN_INTERFACE"
     if [ $ADD_STATUS -eq 0 ]; then
         log INFO "Default route via NAT gateway $NAT_GATEWAY_IP (metric $NAT_GATEWAY_METRIC) successfully applied to $VLAN_INTERFACE."
     else

@@ -64,6 +64,12 @@ rules:
   resources: ["services"]
   verbs: ["get", "list"]
 
+  # Pods on this node, cluster-wide: NAT_GATEWAY_LIVE_NODES=skip checks whether the node carries
+  # workloads before moving its default route.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+
 ---
 
 apiVersion: rbac.authorization.k8s.io/v1

@@ -662,6 +662,21 @@ vlan-manager now waits for that taint to disappear before any step that powers t
 
 ---
 
+## 38. With a NAT gateway: `csi-linode-node` crash-loops with `failed to get node metadata`, volumes do not attach or detach on a node
+
+**Cause:** the node's default route goes via a VLAN gateway, so the Linode metadata service
+(`169.254.169.254`) is routed to that gateway, which cannot answer for the node. The CSI node plugin
+needs the metadata service when it starts; pods started before the route changed keep running, so the
+problem appears only after a restart (an etcd member stays `Terminating` because its volume never
+detaches). `vlan-manager` pins `169.254.169.254/32` via the node's public gateway whenever it manages
+the NAT default route; older versions and default routes changed by other tools do not.
+
+**Check:** `ip route get 169.254.169.254` on the node must not name the VLAN interface.
+
+**Fix:** restart `vlan-manager` on the node (current version pins the route), or by hand:
+`ip route replace 169.254.169.254/32 via <node public gateway> dev <public interface>`, then delete the
+crash-looping `csi-linode-node` pod.
+
 ## General debugging commands
 
 Useful starting points for anything not covered by a specific entry above:
