@@ -76,6 +76,61 @@ cd "$SCRIPT_DIR"
 
 export ETCD_ENDPOINTS="${ETCD_ENDPOINTS:-http://etcd-0.etcd.kube-system.svc.cluster.local:2379,http://etcd-1.etcd.kube-system.svc.cluster.local:2379,http://etcd-2.etcd.kube-system.svc.cluster.local:2379}"
 
+IPAM_PATH_SUMMARY=""
+# IP_ALLOCATOR=ipam: sets IPAM_PATH_SUMMARY after checking, from every
+# vlan-ip-controller pod, which IPAM_URL addresses answer (report only).
+ipam_path_check() {
+  IP_ALLOCATOR_MODE="$(kubectl -n kube-system get configmap vlan-manager-config -o jsonpath='{.data.IP_ALLOCATOR}' 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+  if [[ "$IP_ALLOCATOR_MODE" != "ipam" ]]; then
+    return 0
+  fi
+  echo "  IP_ALLOCATOR=ipam: checking which IPAM addresses each vlan-ip-controller pod can reach..."
+  ALL_PRIVATE_OK="yes" ANY_HTTPS="" PATH_CHECK_FAILED="" PODS_CHECKED=0 UNREACHABLE_PRIVATE=""
+  # Only pods that are staying: right after the rollout an old replica can still be
+  # terminating on an infra-pool node (found live) - it no longer serves and must not count.
+  for POD in $(kubectl get pods -n kube-system -l app=vlan-ip-controller --field-selector=status.phase=Running -o json | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name'); do
+    PATHS_JSON="$(kubectl exec -n kube-system "$POD" -- curl -s --max-time 90 http://localhost:8080/api/v1/ipam/paths 2>/dev/null || true)"
+    if ! echo "$PATHS_JSON" | jq -e '.paths' >/dev/null 2>&1; then
+      echo "    $POD: could not read /api/v1/ipam/paths (${PATHS_JSON:-no answer})"
+      PATH_CHECK_FAILED=1
+      continue
+    fi
+    echo "$PATHS_JSON" | jq -r --arg pod "$POD" '.paths[] | "    \($pod) (\(.url)): " + (if .ok then "OK, role \(.role)" elif .reachable then "answered HTTP \(.http_status)" else "not reachable - \(.error)" end)'
+    POD_PRIVATE_OK="$(echo "$PATHS_JSON" | jq -r '[.paths[] | select(.ok and (.url | startswith("http://")))] | map(.url) | join(",")')"
+    PODS_CHECKED=$((PODS_CHECKED + 1))
+    for ADDR in $(echo "$PATHS_JSON" | jq -r '.paths[] | select((.ok | not) and (.url | startswith("http://"))) | .url | sub("^http://"; "") | sub("[:/].*$"; "")'); do
+      case " $UNREACHABLE_PRIVATE " in *" $ADDR "*) ;; *) UNREACHABLE_PRIVATE="${UNREACHABLE_PRIVATE:+$UNREACHABLE_PRIVATE }$ADDR" ;; esac
+    done
+    if [[ -z "$POD_PRIVATE_OK" ]]; then
+      ALL_PRIVATE_OK="no"
+    fi
+    if echo "$PATHS_JSON" | jq -e '[.paths[] | select(.url | startswith("https://"))] | length > 0' >/dev/null 2>&1; then
+      ANY_HTTPS=1
+    fi
+  done
+  if [[ -n "$PATH_CHECK_FAILED" || "$ALL_PRIVATE_OK" != "yes" || "$PODS_CHECKED" -eq 0 ]]; then
+    IPAM_PATH_SUMMARY="WARNING: not every vlan-ip-controller pod reaches the IPAM over a private (http://) address. Do NOT remove the IPAM's public HTTPS firewall rule yet - new nodes would not get IPs. See docs/TROUBLESHOOTING.md #37."
+    if [[ -n "$UNREACHABLE_PRIVATE" ]]; then
+      echo "  Unreachable private IPAM address(es): $UNREACHABLE_PRIVATE"
+      echo "  If the IPAM is in another region (its VLAN/VPC is not this cluster's), the nodes need a route to it through"
+      echo "  your site-to-site VPN gateway on this cluster's VLAN. Add it to ROUTE_LIST in the ConfigMap (ENABLE_PUSH_ROUTE=\"true\"), e.g.:"
+      for ADDR in $UNREACHABLE_PRIVATE; do
+        echo "    - route_ip: \"<this region's VPN gateway VLAN IP>\""
+        echo "      dest_subnet: \"${ADDR}/32\""
+      done
+      echo "  then re-run ./00-Orchestration-script.sh and this script. Check from a node: ip route get <address> must go via the VPN gateway."
+    fi
+  elif [[ -n "$ANY_HTTPS" ]]; then
+    INSTALL_IPS="$(kubectl get nodes -l infra-pool=true -o jsonpath='{range .items[*]}{range .status.addresses[?(@.type=="ExternalIP")]}{.address}{"\n"}{end}{end}' 2>/dev/null | grep -v ':' | sort -u | paste -sd, - || true)"
+    INSTALL_RULE="lke-$(kubectl -n kube-system get configmap vlan-manager-config -o jsonpath='{.data.LKE_CLUSTER_ID}' 2>/dev/null || true)-install"
+    IPAM_PATH_SUMMARY="Every vlan-ip-controller pod reaches the IPAM over a private address. This cluster no longer needs the IPAM's public HTTPS listener: if you opened the inbound rule ${INSTALL_RULE} in the IPAM's Cloud Firewall for the install, remove it now (infra-pool IPs: ${INSTALL_IPS:-none left - the pool may already be gone}). On LKE Enterprise with the IPAM in the cluster's VPC it was never needed. Keep the https:// entry in IPAM_URL or remove it - unused either way."
+  else
+    IPAM_PATH_SUMMARY="Every vlan-ip-controller pod reaches the IPAM over a private address."
+  fi
+  echo "  $IPAM_PATH_SUMMARY"
+  echo ""
+}
+
 echo "=== Post-migration consolidation: move etcd, vlan-config-controller, and CoreDNS off infra-pool ==="
 echo "Using ETCD_ENDPOINTS=$ETCD_ENDPOINTS"
 echo ""
@@ -234,6 +289,13 @@ fi
 IP_CONTROLLER_NODES=$(kubectl get pods -n kube-system -l app=vlan-ip-controller --field-selector=status.phase=Running -o jsonpath='{.items[*].spec.nodeName}')
 echo "  vlan-ip-controller pods: $IP_CONTROLLER_NODES"
 echo ""
+
+# IP_ALLOCATOR=ipam: the controller now runs on vlan-ready nodes. Check, from every
+# controller pod, which IPAM_URL addresses answer. If a private address (the IPAM's
+# VLAN or VPC IP) works from all of them, the public HTTPS access opened for the
+# install window is no longer needed. Report only - never fails the migration.
+IPAM_PATH_SUMMARY=""
+ipam_path_check
 
 # ---------------------------------------------------------------------------
 # Step 4: CoreDNS
@@ -417,6 +479,10 @@ echo ""
 
 echo "=== Consolidation complete. ==="
 echo ""
+if [[ -n "$IPAM_PATH_SUMMARY" ]]; then
+  echo "IPAM access: $IPAM_PATH_SUMMARY"
+  echo ""
+fi
 echo "Next (manual, not run by this script):"
 echo "  Whenever you're ready (could be right now, could be days from now once"
 echo "  you're comfortable removing the rollback path below), re-confirm and get"

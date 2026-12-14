@@ -93,8 +93,13 @@
 #                          from an external VLAN IPAM (one per Linode account, shared by every
 #                          cluster on the VLAN) instead of chosen by vlan-ip-controller. See
 #                          docs/DEPLOYMENT.md#using-an-external-vlan-ipam.
-# 35. IPAM_URL           - Required with IP_ALLOCATOR=ipam. e.g. http://10.0.0.19:8080, reached
-#                          over the cluster's VPC. Token: 00-vlan-manager-ipam-secret.yaml.
+# 35. IPAM_URL           - Required with IP_ALLOCATOR=ipam. One address or several, comma-
+#                          separated, tried in order. Put the IPAM's VLAN address first (used
+#                          after post-migration-consolidate.sh), then the path for the install
+#                          window: its VPC address (LKE-E) or its public https:// address (LKE
+#                          Standard). Token: 00-vlan-manager-ipam-secret.yaml.
+#     IPAM_TLS_FINGERPRINT - With an https:// IPAM_URL entry whose certificate is self-signed:
+#                          "sha256:<hex>" as printed by `python3 -m ipam tls-cert`.
 # 36. IPAM_NETWORK_LABEL - Optional. Network label registered in the IPAM (default VLAN_LABEL).
 # 37. IPAM_ACCOUNT       - Optional. IPAM account name, if the IPAM serves several accounts.
 # 38. IPAM_TIMEOUT_SECONDS - Optional. Per-claim timeout (default 90).
@@ -358,7 +363,8 @@ data:
   # freed by the IPAM (Linode delete events) and, as a backstop, by the reconciler
   # (this cluster's claims whose Linode is gone, confirmed on two runs).
   # IP_ALLOCATOR: "ipam"
-  # IPAM_URL: "http://10.0.0.19:8080"
+  # IPAM_URL: "http://10.60.0.2:8080,https://203.0.113.10"   # VLAN first, then install-window path
+  # IPAM_TLS_FINGERPRINT: "sha256:<64 hex>"                   # needed for a self-signed https:// address
   # IPAM_NETWORK_LABEL: ""   # default: VLAN_LABEL
 
   # Linode Region Name

@@ -588,11 +588,27 @@ def reserved_set(ip_net: ipaddress.IPv4Network) -> set:
 # own allocations, the IPAM knows all of them.
 #
 #   IP_ALLOCATOR          "etcd" (default, historical behavior) or "ipam"
-#   IPAM_URL              e.g. http://10.0.0.5:8080 (reached over the cluster's VPC)
+#   IPAM_URL              one address, or several comma-separated, tried in order:
+#                         e.g. "http://<ipam-vlan-ip>:8080,https://<ipam-public-ip>"
+#   IPAM_TLS_FINGERPRINT  "sha256:<hex>" of the IPAM's certificate (as printed by
+#                         `python3 -m ipam tls-cert`). Required for an https:// address
+#                         unless its certificate is signed by a public CA.
 #   IPAM_API_TOKEN        operator-role token (Secret)
 #   IPAM_NETWORK_LABEL    network label registered in the IPAM (default: VLAN_LABEL)
 #   IPAM_ACCOUNT          IPAM account name, if the IPAM serves more than one
 #   IPAM_TIMEOUT_SECONDS  per-request timeout (default 90; a claim scans Linode live)
+#
+# Why a list: before post-migration-consolidate.sh this controller runs on infra-pool,
+# which has no VLAN (and, on LKE Standard, no VPC either), so it reaches the IPAM over
+# its VPC address (LKE-E) or its public HTTPS address (LKE Standard). After migration
+# it runs on vlan-ready nodes and reaches the IPAM's VLAN address. Put the VLAN address
+# first: an address that cannot be connected to (connect timeout IPAM_CONNECT_TIMEOUT)
+# falls through to the next. Only a connection failure falls through - an IPAM that
+# answered (any HTTP status) or timed out mid-request is the same IPAM behind every
+# address, so the answer is used as-is (all IPAM calls are idempotent anyway).
+# Plain http:// to a public IP is refused (the token would cross the internet in clear).
+# The certificate fingerprint is checked during the TLS handshake, before any request
+# bytes (and so the token) are sent.
 #
 # The claim key is "lke-<LKE_CLUSTER_ID>-<linode_id>": the same Linode always gets
 # the same IP back (a retried or restarted onboarding never takes a second one), and
@@ -626,6 +642,49 @@ def ipam_headers() -> dict:
             "Content-Type": "application/json"}
 
 
+IPAM_CONNECT_TIMEOUT = 5   # seconds; an unreachable address falls through to the next one this fast
+
+
+def ipam_urls() -> list:
+    return [u.strip().rstrip("/") for u in os.getenv("IPAM_URL", "").split(",") if u.strip()]
+
+
+def ipam_tls_fingerprint() -> str:
+    """IPAM_TLS_FINGERPRINT as bare lowercase hex ('sha256:' prefix and ':' separators dropped)."""
+    fp = os.getenv("IPAM_TLS_FINGERPRINT", "").strip().lower()
+    if fp.startswith("sha256:"):
+        fp = fp[len("sha256:"):]
+    return fp.replace(":", "")
+
+
+def ipam_timeout() -> int:
+    try:
+        return int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90)
+    except ValueError:
+        return 90
+
+
+def ipam_url_problem(url):
+    """Why this IPAM_URL entry is unusable, or None."""
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url)
+        host = u.hostname
+    except ValueError:
+        return f"{url!r} is not a valid URL"
+    if u.scheme not in ("http", "https") or not host:
+        return f"{url!r} must look like http://<private-ip>:<port> or https://<host>"
+    if u.scheme == "http":
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return None      # a DNS name: cannot tell, allowed
+        if ip.is_global:
+            return (f"{url!r} is plain HTTP to a public address - the API token would cross the internet "
+                    f"unencrypted. Use the IPAM's https:// listener (IPAM_TLS_LISTEN) with IPAM_TLS_FINGERPRINT.")
+    return None
+
+
 def ipam_check_config():
     """Returns an error string if IPAM mode is misconfigured, else None."""
     missing = [k for k in ("IPAM_URL", "IPAM_API_TOKEN", "REGION", "LKE_CLUSTER_ID") if not os.getenv(k, "").strip()]
@@ -633,7 +692,94 @@ def ipam_check_config():
         missing.append("IPAM_NETWORK_LABEL (or VLAN_LABEL)")
     if missing:
         return "IP_ALLOCATOR=ipam but these are not set: " + ", ".join(missing)
+    for url in ipam_urls():
+        problem = ipam_url_problem(url)
+        if problem:
+            return "IPAM_URL: " + problem
+    fp = ipam_tls_fingerprint()
+    if fp and (len(fp) != 64 or any(c not in "0123456789abcdef" for c in fp)):
+        return "IPAM_TLS_FINGERPRINT must be sha256:<64 hex digits>, as printed by `python3 -m ipam tls-cert`"
     return None
+
+
+class _PinnedTLSAdapter(requests.adapters.HTTPAdapter):
+    """HTTPS that trusts exactly one certificate: urllib3 compares the server certificate's
+    SHA-256 with assert_fingerprint during the handshake and aborts on a mismatch, before any
+    request is sent. CA/hostname checks are not needed then (a self-signed IPAM cert is fine)."""
+
+    def __init__(self, fingerprint):
+        self._fingerprint = fingerprint
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["assert_fingerprint"] = self._fingerprint
+        return super().init_poolmanager(*args, **kwargs)
+
+
+_IPAM_PINNED = {"fp": None, "session": None}
+_IPAM_PINNED_LOCK = threading.Lock()
+
+
+def _ipam_pinned_session(fingerprint):
+    with _IPAM_PINNED_LOCK:
+        if _IPAM_PINNED["fp"] != fingerprint:
+            s = requests.Session()
+            s.trust_env = False          # no proxy from the environment: the pin must apply to the IPAM itself
+            s.mount("https://", _PinnedTLSAdapter(fingerprint))
+            _IPAM_PINNED.update(fp=fingerprint, session=s)
+        return _IPAM_PINNED["session"]
+
+
+def _ipam_send(method, url, **kw):
+    fp = ipam_tls_fingerprint()
+    if url.lower().startswith("https://") and fp:
+        return _ipam_pinned_session(fp).request(method.upper(), url, verify=False, **kw)
+    return getattr(requests, method.lower())(url, **kw)
+
+
+class IpamUnreachable(Exception):
+    pass
+
+
+def _ipam_tls_failure_reason(url, err):
+    """Turn a TLS failure into an actionable message. With a pinned fingerprint, fetch the
+    certificate the address actually presents (handshake only - nothing is sent) and name both."""
+    fp = ipam_tls_fingerprint()
+    if not fp:
+        return f"TLS check failed (certificate not trusted - set IPAM_TLS_FINGERPRINT for a self-signed IPAM): {err}"
+    from urllib.parse import urlparse
+    import hashlib
+    import ssl as _ssl
+    try:
+        u = urlparse(url)
+        pem = _ssl.get_server_certificate((u.hostname, u.port or 443), timeout=IPAM_CONNECT_TIMEOUT)
+        got = hashlib.sha256(_ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+    except Exception:  # noqa: BLE001 - diagnostics only
+        got = None
+    if got and got != fp:
+        return (f"IPAM certificate changed: expected IPAM_TLS_FINGERPRINT sha256:{fp}, the server presents sha256:{got}. "
+                f"If the IPAM's certificate was really replaced, update IPAM_TLS_FINGERPRINT; otherwise this is not the IPAM.")
+    return f"TLS check failed: {err}"
+
+
+def ipam_call(method, path, read_timeout=None, **kw):
+    """Send one IPAM request, trying each IPAM_URL address in order. Returns (response, base_url).
+    Falls through to the next address only on a connection failure (refused, unreachable, connect
+    timeout, TLS/fingerprint failure); raises IpamUnreachable when none could be connected to.
+    A read timeout is raised as-is (requests.Timeout): the IPAM was reached and may still act."""
+    errors = []
+    for base in ipam_urls():
+        try:
+            r = _ipam_send(method, base + path, timeout=(IPAM_CONNECT_TIMEOUT, read_timeout or ipam_timeout()), **kw)
+            return r, base
+        except requests.exceptions.SSLError as e:
+            reason = _ipam_tls_failure_reason(base, e)
+            log("ERROR", f"IPAM {base}: {reason}")
+            errors.append(f"{base}: {reason}")
+        except requests.ConnectionError as e:     # includes ConnectTimeout
+            log("DEBUG", f"IPAM {base} not reachable: {e}")
+            errors.append(f"{base}: {type(e).__name__}")
+    raise IpamUnreachable("no IPAM address reachable (" + "; ".join(errors or ["IPAM_URL is empty"]) + ")")
 
 
 def allocate_from_ipam(linode_id, node_name):
@@ -663,20 +809,18 @@ def allocate_from_ipam(linode_id, node_name):
     }
     if os.getenv("IPAM_ACCOUNT", "").strip():
         body["account"] = os.getenv("IPAM_ACCOUNT", "").strip()
-    url = os.getenv("IPAM_URL", "").strip().rstrip("/") + "/api/v1/claim"
-    try:
-        timeout = int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90)
-    except ValueError:
-        timeout = 90
-
     # One claim at a time per replica: each claim makes the IPAM scan the region's
     # instances live, so a burst of parallel claims multiplies Linode API load.
     with IPAM_CLAIM_LOCK:
         try:
-            r = requests.post(url, json=body, headers=ipam_headers(), timeout=timeout)
-        except requests.RequestException as e:
-            log("ERROR", f"IPAM claim for {key}: IPAM unreachable at {url}: {e}")
+            r, base = ipam_call("POST", "/api/v1/claim", json=body, headers=ipam_headers())
+        except IpamUnreachable as e:
+            log("ERROR", f"IPAM claim for {key}: {e}")
             return jsonify({"error": f"IPAM unreachable, retry later: {e}"}), 503
+        except requests.RequestException as e:
+            log("ERROR", f"IPAM claim for {key}: request failed: {e}")
+            return jsonify({"error": f"IPAM request failed, retry later: {e}"}), 503
+        log("DEBUG", f"IPAM claim for {key} answered by {base}")
     try:
         data = r.json()
     except ValueError:
@@ -701,6 +845,11 @@ def allocate_from_ipam(linode_id, node_name):
     if r.status_code >= 500:
         log("ERROR", f"IPAM claim for {key}: HTTP {r.status_code}: {ipam_msg}")
         return jsonify({"error": f"IPAM error HTTP {r.status_code}, retry later: {ipam_msg}"}), 503
+    if r.status_code == 409 and "full" in ipam_msg.lower():
+        msg = (f"IPAM network {body['vlan']} ({body['region']}) is full: {ipam_msg}. Free or add addresses in the "
+               "IPAM - this is not a configuration error.")
+        log("ERROR", f"IPAM claim for {key}: {msg}")
+        return jsonify({"error": msg}), 409
     if r.status_code != 200:
         log("ERROR", f"IPAM claim for {key} refused (HTTP {r.status_code}): {ipam_msg}")
         return jsonify({"error": f"IPAM refused the claim (HTTP {r.status_code}): {ipam_msg}"}), 409
@@ -748,8 +897,10 @@ IPAM_RECONCILE_LOCK = threading.Lock()
 
 
 def _ipam_get(path):
-    r = requests.get(os.getenv("IPAM_URL", "").strip().rstrip("/") + path, headers=ipam_headers(),
-                     timeout=int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90))
+    try:
+        r, _ = ipam_call("GET", path, headers=ipam_headers())
+    except IpamUnreachable as e:
+        raise RuntimeError(str(e))
     if r.status_code != 200:
         raise RuntimeError(f"IPAM GET {path} -> HTTP {r.status_code}: {(r.text or '')[:200]}")
     return r.json()
@@ -841,10 +992,9 @@ def ipam_reconcile(min_age, max_release, dry_run=False):
         if os.getenv("IPAM_ACCOUNT", "").strip():
             params["account"] = os.getenv("IPAM_ACCOUNT", "").strip()
         try:
-            r = requests.delete(os.getenv("IPAM_URL", "").strip().rstrip("/") + "/api/v1/claim", params=params,
-                                headers=ipam_headers(), timeout=int(os.getenv("IPAM_TIMEOUT_SECONDS", "90") or 90))
+            r, _ = ipam_call("DELETE", "/api/v1/claim", params=params, headers=ipam_headers())
             ok = r.status_code == 200
-        except requests.RequestException as e:
+        except (IpamUnreachable, requests.RequestException) as e:
             ok, r = False, None
             log("ERROR", f"IPAM reconcile: release of {rid} failed: {e}")
         if ok:
@@ -880,27 +1030,59 @@ def ipam_reconcile_route():
     return jsonify(body), code
 
 
+def ipam_probe_paths():
+    """Check every IPAM_URL address separately (GET /api/me with the token). Diagnostics only."""
+    out = []
+    for base in ipam_urls():
+        entry = {"url": base, "reachable": False}
+        try:
+            r = _ipam_send("GET", base + "/api/me", headers=ipam_headers(), timeout=(IPAM_CONNECT_TIMEOUT, 15))
+            entry["reachable"] = True
+            entry["http_status"] = r.status_code
+            if r.status_code == 200:
+                try:
+                    entry["role"] = (r.json() or {}).get("role")
+                except ValueError:
+                    entry["role"] = None
+        except requests.exceptions.SSLError as e:
+            entry["error"] = _ipam_tls_failure_reason(base, e)
+        except requests.RequestException as e:
+            entry["error"] = f"{type(e).__name__}: {e}"
+        entry["ok"] = entry.get("http_status") == 200 and entry.get("role") in ("operator", "admin")
+        out.append(entry)
+    return out
+
+
+@app.get("/api/v1/ipam/paths")
+def ipam_paths_route():
+    if ip_allocator_mode() != "ipam":
+        return jsonify({"error": "IP_ALLOCATOR is not ipam"}), 409
+    err = ipam_check_config()
+    if err:
+        return jsonify({"error": err}), 500
+    return jsonify({"node": os.getenv("NODE_NAME", ""), "paths": ipam_probe_paths()}), 200
+
+
 def ipam_startup_check():
-    """Log (never fail) whether the IPAM is reachable and the token's role, at startup."""
+    """Log (never fail) which IPAM addresses are reachable and the token's role, at startup."""
     if ip_allocator_mode() != "ipam":
         return
     err = ipam_check_config()
     if err:
         log("ERROR", err)
         return
-    url = os.getenv("IPAM_URL", "").strip().rstrip("/") + "/api/me"
-    try:
-        r = requests.get(url, headers=ipam_headers(), timeout=15)
-        role = (r.json() or {}).get("role") if r.status_code == 200 else None
-    except Exception as e:  # noqa: BLE001 - diagnostics only
-        log("WARN", f"IP_ALLOCATOR=ipam: IPAM not reachable at {url} yet ({e}); allocations return 503 until it is.")
-        return
-    if r.status_code != 200:
-        log("WARN", f"IP_ALLOCATOR=ipam: IPAM at {url} answered HTTP {r.status_code} - check IPAM_API_TOKEN.")
-    elif role not in ("operator", "admin"):
-        log("WARN", f"IP_ALLOCATOR=ipam: token role is '{role}', claims will need approval - use an operator token.")
-    else:
-        log("INFO", f"IP_ALLOCATOR=ipam: IPAM reachable at {os.getenv('IPAM_URL', '').strip()}, token role '{role}', network {ipam_network_label()}.")
+    paths = ipam_probe_paths()
+    for p in paths:
+        if p["ok"]:
+            log("INFO", f"IP_ALLOCATOR=ipam: IPAM reachable at {p['url']}, token role '{p['role']}', network {ipam_network_label()}.")
+        elif p.get("http_status") == 200:
+            log("WARN", f"IP_ALLOCATOR=ipam: token role at {p['url']} is '{p.get('role')}', claims will need approval - use an operator token.")
+        elif p["reachable"]:
+            log("WARN", f"IP_ALLOCATOR=ipam: IPAM at {p['url']} answered HTTP {p['http_status']} - check IPAM_API_TOKEN.")
+        else:
+            log("INFO" if len(paths) > 1 else "WARN", f"IP_ALLOCATOR=ipam: IPAM not reachable at {p['url']} from here ({p.get('error')}).")
+    if not any(p["ok"] for p in paths):
+        log("WARN", "IP_ALLOCATOR=ipam: no IPAM address usable yet; allocations return 503 until one is.")
 
 # --------------------------------------------------------------------------------------
 # POST /allocate

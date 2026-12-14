@@ -744,6 +744,41 @@ Create_vlan_manager_daemonset() {
 }
 
 #############################################
+# IP_ALLOCATOR=ipam: once vlan-ip-controller is up, ask every replica which
+# IPAM_URL address actually works from where it runs, and say whether the
+# IPAM's public HTTPS access is needed for this install. Report only.
+#############################################
+report_ipam_install_path() {
+  local mode pods pod json n=0 private_all=yes https_all=yes failed="" cid
+  mode="$(get_cm_value IP_ALLOCATOR | tr '[:upper:]' '[:lower:]')"
+  [[ "$mode" == "ipam" ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  cid="$(get_cm_value LKE_CLUSTER_ID)"
+  pods="$(kubectl get pods -n kube-system -l app=vlan-ip-controller --field-selector=status.phase=Running -o json 2>/dev/null \
+    | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.name' 2>/dev/null || true)"
+  for pod in $pods; do
+    json="$(kubectl exec -n kube-system "$pod" -- curl -s --max-time 90 http://localhost:8080/api/v1/ipam/paths 2>/dev/null || true)"
+    if ! jq -e '.paths' >/dev/null 2>&1 <<<"$json"; then
+      failed="${failed} ${pod}"
+      continue
+    fi
+    n=$((n + 1))
+    jq -r --arg pod "$pod" '.paths[] | "  \($pod) (\(.url)): " + (if .ok then "OK, role \(.role)" elif .reachable then "answered HTTP \(.http_status)" else "not reachable" end)' <<<"$json" | while IFS= read -r line; do log "$line"; done
+    jq -e '[.paths[] | select(.ok and (.url | startswith("http://")))] | length > 0' >/dev/null <<<"$json" || private_all=no
+    jq -e '[.paths[] | select(.ok and (.url | startswith("https://")))] | length > 0' >/dev/null <<<"$json" || https_all=no
+  done
+  if [[ $n -eq 0 || -n "$failed" ]]; then
+    log "WARNING: IP_ALLOCATOR=ipam: could not ask every vlan-ip-controller pod which IPAM address works (${failed# }). Check: kubectl exec -n kube-system deploy/vlan-ip-controller -- curl -s localhost:8080/api/v1/ipam/paths"
+  elif [[ $private_all == yes ]]; then
+    log "IP_ALLOCATOR=ipam: every vlan-ip-controller pod reaches the IPAM over a private address - no public access to the IPAM is needed (do not open a lke-${cid}-install rule)."
+  elif [[ $https_all == yes ]]; then
+    log "IP_ALLOCATOR=ipam: vlan-ip-controller reaches the IPAM only over public HTTPS. Keep the lke-${cid}-install firewall rule until post-migration-consolidate.sh says it can be removed."
+  else
+    log "WARNING: IP_ALLOCATOR=ipam: vlan-ip-controller cannot reach the IPAM from every pod. New nodes wait for an IP (they are never powered off without one) until it can. See docs/TROUBLESHOOTING.md #37."
+  fi
+}
+
+#############################################
 # Read value from vlan-manager ConfigMap
 #############################################
 get_cm_value() {
@@ -751,6 +786,40 @@ get_cm_value() {
 
   kubectl -n kube-system get configmap vlan-manager-config \
     -o "jsonpath={.data.${key}}" 2>/dev/null || true
+}
+
+#############################################
+# IP_ALLOCATOR=ipam with an https:// IPAM_URL entry: until
+# post-migration-consolidate.sh, vlan-ip-controller runs on infra-pool, which has
+# no VLAN (and on LKE Standard no VPC), so it reaches the IPAM over its public
+# HTTPS address. Print the infra-pool nodes' public IPs - the only sources the
+# IPAM's Cloud Firewall needs to allow during that window. Informational only:
+# this script never changes the IPAM's firewall.
+#############################################
+print_ipam_install_access_hint() {
+  local mode urls https_urls ips port
+  mode="$(get_cm_value IP_ALLOCATOR | tr '[:upper:]' '[:lower:]')"
+  [[ "$mode" == "ipam" ]] || return 0
+  urls="$(get_cm_value IPAM_URL)"
+  https_urls="$(tr ',' '\n' <<<"$urls" | sed 's/^ *//; s/ *$//' | grep -i '^https://' || true)"
+  [[ -n "$https_urls" ]] || return 0
+  ips="$(kubectl get nodes -l infra-pool=true -o jsonpath='{range .items[*]}{range .status.addresses[?(@.type=="ExternalIP")]}{.address}{"\n"}{end}{end}' 2>/dev/null | grep -v ':' | sort -u | paste -sd, - || true)"
+  port="$(head -1 <<<"$https_urls" | sed -E 's#^https://[^/:]+:?([0-9]*).*#\1#')"
+  if [[ "$(get_cm_value LKE_CLUSTER_TYPE | tr '[:upper:]' '[:lower:]')" == "enterprise" ]]; then
+    # LKE-E infra-pool nodes are on the cluster's VPC: if the IPAM has an address there
+    # (and IPAM_URL lists it), that is used and the public listener is not needed at all.
+    log "IP_ALLOCATOR=ipam: LKE Enterprise - infra-pool is on the cluster VPC. If IPAM_URL includes the IPAM's address in this VPC, no public access is needed (checked once vlan-ip-controller is up)."
+    log "  Only if the IPAM is NOT in this cluster's VPC, vlan-ip-controller needs $(head -1 <<<"$https_urls") until post-migration-consolidate.sh is run:"
+  else
+    log "IP_ALLOCATOR=ipam: until post-migration-consolidate.sh is run, vlan-ip-controller reaches the IPAM at $(head -1 <<<"$https_urls")."
+  fi
+  if [[ -n "$ips" ]]; then
+    log "  Allow TCP ${port:-443} in the IPAM's Cloud Firewall from these infra-pool public IPs only (never 0.0.0.0/0): ${ips}"
+    log "  Add it as its own inbound rule labelled lke-$(get_cm_value LKE_CLUSTER_ID)-install (do not edit an existing rule), so it is obvious what to remove later."
+  else
+    log "  WARNING: could not read the infra-pool nodes' public IPs - list them with: kubectl get nodes -l infra-pool=true -o wide"
+  fi
+  log "  If an infra-pool node is recycled its IP changes - re-run this script to print the new list. Remove the rule after post-migration-consolidate.sh confirms the private path works."
 }
 
 #############################################
@@ -1527,6 +1596,8 @@ if infra_pool_migration_already_done; then
 elif ! ensure_infra_pool; then
     echo "infra-pool setup failed - see the error above. Deployment cannot continue without a working infra-pool (etcd/CoreDNS/Kyverno have nowhere to schedule)."
     exit 1
+else
+    print_ipam_install_access_hint
 fi
 
 # === Step 3.5: Ensure the app-pool's permanent taint is set, without ===
@@ -1796,6 +1867,8 @@ if [[ "$VLAN_IP_CONTROLLER_HEALTHY" != "true" ]]; then
     echo "Logs saved to vlan-ip-controller-logs.txt"
     exit 1
 fi
+
+report_ipam_install_path
 
 # === Step 7: Install Kyverno + Apply VLAN-ready Policy ===
 ENABLE_KYVERNO="$(get_cm_value ENABLE_KYVERNO | tr '[:upper:]' '[:lower:]')"

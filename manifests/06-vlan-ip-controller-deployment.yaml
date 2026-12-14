@@ -170,6 +170,16 @@ spec:
                   name: vlan-manager-config
                   key: IPAM_URL
                   optional: true
+            - name: IPAM_TLS_FINGERPRINT
+              valueFrom:
+                configMapKeyRef:
+                  name: vlan-manager-config
+                  key: IPAM_TLS_FINGERPRINT
+                  optional: true
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             - name: IPAM_NETWORK_LABEL
               valueFrom:
                 configMapKeyRef:

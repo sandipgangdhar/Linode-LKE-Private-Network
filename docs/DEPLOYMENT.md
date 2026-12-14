@@ -535,11 +535,38 @@ A replacement node (recycle, autoscaler) is a new Linode, so it claims a new key
 
 **Requirements**
 
-1. **Network path over the VPC.** `vlan-ip-controller` pods must reach the IPAM's VPC address (`IPAM_URL`).
-   - LKE Enterprise: every node, including infra-pool, is on the cluster's VPC (`lke<cluster-id>`). Give the IPAM instance an interface in that VPC's subnet. Verified live.
-   - LKE Standard: infra-pool nodes have no VPC (only app-pool nodes get one, through `ENABLE_VPC_INTERFACE`), so the IPAM is not reachable over the VPC from where `vlan-ip-controller` runs. Not supported yet in this mode.
-   - Allow TCP to the IPAM port from the VPC subnet in the IPAM instance's Cloud Firewall (and in the host firewall, e.g. ufw, if enabled).
-   - **Clusters in another subnet of the same VPC** (e.g. a second LKE-E cluster created inside an existing VPC): the IPAM host only has a connected route to its own subnet, and its default route is the public interface, so its replies to the other subnet leave through the public interface and are lost (found live: `IPAM unreachable` from the second cluster). Add a route for each cluster subnet via the IPAM's own VPC subnet gateway (the first address of that subnet), persistently. On a Linode with Network Helper (systemd-networkd), use a drop-in, which Network Helper does not overwrite:
+1. **Network path to the IPAM.** Only `vlan-ip-controller` talks to the IPAM. Where it runs changes once, so `IPAM_URL` takes several comma-separated addresses, tried in order; an address that cannot be connected to (5 s) falls through to the next:
+   - **Before `post-migration-consolidate.sh`** it runs on infra-pool, which has no VLAN. On LKE Enterprise infra-pool is on the cluster's VPC, so it uses the IPAM's VPC address. On LKE Standard infra-pool has no VPC either, so it uses the IPAM's **public HTTPS** address for this window.
+   - **After `post-migration-consolidate.sh`** it runs on `vlan-ready` nodes and uses the IPAM's **VLAN** address.
+
+   Put the VLAN address first:
+
+   | Cluster | `IPAM_URL` |
+   |---|---|
+   | LKE Standard | `http://<ipam-vlan-ip>:8080,https://<ipam-public-ip>` |
+   | LKE Enterprise | `http://<ipam-vlan-ip>:8080,http://<ipam-vpc-ip>:8080` |
+
+   Nothing needs changing between the two phases. Because only a connection failure falls through, one list naming all three IPAM addresses (`http://<vlan-ip>:8080,http://<vpc-ip>:8080,https://<public-ip>`) also works for every cluster and both LKE types; the public entry only connects while its firewall rule is open for that cluster.
+
+   **IPAM in another region.** A VLAN and a VPC each exist in one region only. A cluster in a different region from the IPAM reaches its VLAN or VPC address only through your site-to-site VPN, so its nodes need a route to it via the VPN gateway on the cluster's VLAN: add the address to `ROUTE_LIST` (with `ENABLE_PUSH_ROUTE: "true"`), e.g. `route_ip: <VPN gateway VLAN IP>`, `dest_subnet: <ipam-vlan-ip>/32`. `post-migration-consolidate.sh` prints this route when the private path fails.
+
+   **The IPAM side:**
+   - It listens on its VLAN address (`IPAM_LISTEN` includes `<vlan-ip>:8080`), and on its VPC address for LKE-E.
+   - For an LKE Standard install it also serves HTTPS on its public address: `IPAM_TLS_LISTEN=0.0.0.0:443` with a certificate from `python3 -m ipam tls-cert`. That command prints `fingerprint sha256:...`; put it in the ConfigMap as `IPAM_TLS_FINGERPRINT`.
+   - The controller then trusts exactly that certificate, checked in the TLS handshake before the token is sent. Plain `http://` to a public address is refused.
+
+   **Public access for the install window (LKE Standard only):** on LKE Enterprise the infra-pool reaches the IPAM's VPC address, so no public rule is needed. Once `vlan-ip-controller` is up, `00-Orchestration-script.sh` asks every replica which IPAM address works and says so: `no public access to the IPAM is needed`, `reaches the IPAM only over public HTTPS` (keep the rule), or a `WARNING` (nothing reachable yet; new nodes wait).
+   1. In the IPAM's Cloud Firewall, add a **separate** inbound rule labelled `lke-<LKE_CLUSTER_ID>-install` allowing TCP 443 **only from the infra-pool nodes' public IPs**, never `0.0.0.0/0`. Do not edit an existing admin rule: a rule of its own makes clear what to remove later. `00-Orchestration-script.sh` prints the exact IPs and rule name after setting up infra-pool. If an infra-pool node is recycled, its IP changes: re-run the script for the new list. Until the rule is in place, the controller's HTTPS attempts time out and new nodes wait.
+   2. Run `post-migration-consolidate.sh` once every app-pool node is `vlan-ready`. After moving the controller it checks, from every controller pod, which IPAM addresses answer.
+   3. If it reports that every pod reaches the IPAM over a private address, remove that rule (it prints the rule name and the IPs). If it prints `WARNING ... Do NOT remove`, keep the rule: the cluster still needs it, and removing it stops new nodes getting IPs. Fix the VLAN path first (TROUBLESHOOTING #37).
+   4. If you never run the post-migration step, the controller stays on infra-pool, and the public rule must stay too.
+
+   **Over the VLAN or VPC:**
+   - Allow the IPAM port from the VLAN (or VPC subnet) in the IPAM's firewalls (Cloud Firewall, plus ufw or similar if enabled).
+   - A pod reaching the IPAM's VLAN address leaves through its node, so the IPAM sees the node's VLAN IP, which changes when the controller moves. Allow the whole VLAN range, not single IPs.
+   - **Clusters in another subnet of the same VPC** (LKE-E, VPC path; e.g. a second LKE-E cluster created inside an existing VPC):
+     - The problem: the IPAM host only has a connected route to its own subnet, and its default route is the public interface. Its replies to the other subnet leave through the public interface and are lost (found live: `IPAM unreachable` from the second cluster).
+     - The fix: add a route for each cluster subnet via the IPAM's own VPC subnet gateway (the first address of that subnet), persistently. On a Linode with Network Helper (systemd-networkd), use a drop-in, which Network Helper does not overwrite:
      ```bash
      # IPAM's VPC interface is eth2 in 10.0.0.0/13 (gateway 10.0.0.1); the cluster's subnet is 10.8.0.0/13
      mkdir -p /etc/systemd/network/05-eth2.network.d
@@ -547,13 +574,14 @@ A replacement node (recycle, autoscaler) is a new Linode, so it claims a new key
      networkctl reload && networkctl reconfigure eth2
      ip route get 10.8.0.2   # must say "via 10.0.0.1 dev eth2"
      ```
-     Or give the IPAM an interface in each cluster's subnet instead.
+     Or give the IPAM an interface in each cluster's subnet instead. The VLAN path has no such issue: the VLAN is one flat network.
+   - **After migration, replace nodes in batches, never all at once.** The controller (like etcd) runs only on `vlan-ready` nodes. If every one of them is replaced at the same time, it has nowhere to run, and the new nodes cannot get IPs.
 2. **Network registered in the IPAM:** label = `VLAN_LABEL` (or set `IPAM_NETWORK_LABEL`), the cluster's region, the VLAN's real CIDR, the gateway if any. Approvals must be off for it.
 3. **Operator-role token:** create an IPAM user with role `operator` and put its token in `00-vlan-manager-ipam-secret.yaml` (copy from `00-vlan-manager-ipam-secret.example.template.yaml`). This Secret is separate from `vlan-manager-secrets` and not immutable, so rotating the token is "edit the file, re-run the script".
 4. **Existing nodes:** run an IPAM sync with "import untracked" before switching, so addresses already attached are recorded. The IPAM's live check avoids them regardless.
 5. **Release on delete must stay on** in the IPAM (`IPAM_RELEASE_ON_DELETE=1`, its default). Do not mark LKE node IPs sticky: a replacement node has a new name, so a held sticky IP would never be reused.
 
-**Configuration** (ConfigMap): `IP_ALLOCATOR: "ipam"`, `IPAM_URL`, optional `IPAM_NETWORK_LABEL`, `IPAM_ACCOUNT`, `IPAM_TIMEOUT_SECONDS`. Re-run `./00-Orchestration-script.sh`: it applies the IPAM Secret and restarts `vlan-ip-controller`, nothing else. Its log then shows `IP_ALLOCATOR=ipam: IPAM reachable at ..., token role 'operator'`.
+**Configuration** (ConfigMap): `IP_ALLOCATOR: "ipam"`, `IPAM_URL` (one address or an ordered list), `IPAM_TLS_FINGERPRINT` (with an `https://` address whose certificate is self-signed), optional `IPAM_NETWORK_LABEL`, `IPAM_ACCOUNT`, `IPAM_TIMEOUT_SECONDS`. Re-run `./00-Orchestration-script.sh`: it applies the IPAM Secret and restarts `vlan-ip-controller`, nothing else. Its log then shows one line per address: `IP_ALLOCATOR=ipam: IPAM reachable at <url>, token role 'operator'`, or `not reachable at <url> from here` (expected for the VLAN address before migration). To check at any time: `kubectl exec -n kube-system deploy/vlan-ip-controller -- curl -s localhost:8080/api/v1/ipam/paths`.
 
 **What changes in this mode**
 
